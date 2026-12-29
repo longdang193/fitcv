@@ -80,7 +80,7 @@ from fitcv.ranking import _normalize_text, _role_family_neighbors, infer_role_fa
 from fitcv.rule_filter import canonicalize_skill
 from fitcv.requirement_source_blocks import (
     compound_shared_scope_unverified, complete_group_scope, literal_skill_mention,
-    source_attested_skill_mode, verified_skill_leaves,
+    SOURCE_ATTESTED_SCOPE_REVISION, source_attested_skill_mode, verified_skill_leaves,
 )
 
 
@@ -1110,6 +1110,7 @@ def build_cv_analysis_input_fingerprint(
         **({
             "required_skill_proof_mode": job_context["required_skill_proof_mode"],
             "source_skill_clauses": list(job_context.get("mandatory_clauses") or []),
+            "source_attested_scope_revision": SOURCE_ATTESTED_SCOPE_REVISION,
         } if isinstance(job_context, dict) and source_attested_skill_mode(job_context) else {}),
         "requirement_descriptors": [
             {

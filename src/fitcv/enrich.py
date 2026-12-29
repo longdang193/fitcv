@@ -1711,16 +1711,41 @@ _NEGATED_REQUIREMENT_RE = re.compile(
 _IDEAL_HOURS_RE = re.compile(r"^(?:Arbeitszeit|Working hours)\s*:\s*(?:idealerweise|ideally)\b[^;!?\n]+[.!]?\s*$", re.I)
 
 
-def _dedupe_grounded_fallbacks(clauses: list[dict[str, Any]]) -> list[dict[str, Any]]:
+def _dedupe_grounded_fallbacks(
+    clauses: list[dict[str, Any]], *, source_attested: bool = False,
+) -> list[dict[str, Any]]:
     # The punctuation-tolerant check requires the richer occurrence to have
     # passed exact source-span and graph grounding. Never let a model's
     # unverified companion erase a real source-backed fallback.
     verified = {(_fallback_clause_key(str(c["value"])), c.get("required")) for c in clauses
                 if c.get("occurrence_id") and c.get("source_grounding") == "verified"}
+    # In the experimental route, an identifiable generated fallback may cite
+    # just the inner wording of an already verified occurrence. Exact source
+    # containment (not semantic/fuzzy similarity) establishes redundancy.
+    root_ranges = []
+    if source_attested:
+        for c in clauses:
+            if not c.get("occurrence_id") or c.get("source_grounding") != "verified" or c.get("compound_child"):
+                continue
+            root_ranges.extend((span["start"], span["end"], c.get("required"))
+                               for span in c.get("source_spans") or []
+                               if span.get("source_field") == "description"
+                               and type(span.get("start")) is int and type(span.get("end")) is int)
+
+    def contained(c):
+        spans = c.get("source_spans") or []
+        if not source_attested or c.get("source_grounding") != "verified" or len(spans) != 1:
+            return False
+        span = spans[0]
+        if span.get("source_field") != "description" or type(span.get("start")) is not int or type(span.get("end")) is not int:
+            return False
+        return any(start <= span["start"] < span["end"] <= end and required == c.get("required")
+                   for start, end, required in root_ranges)
+
     return [c for c in clauses if not (
         c.get("clause_type") == "mandatory" and not c.get("occurrence_id") and not c.get("compound_operator")
         and c.get("clause_id") == hashlib.sha256(f"mandatory\0{c['value']}".encode("utf-8")).hexdigest()[:16]
-        and (_fallback_clause_key(str(c["value"])), c.get("required")) in verified
+        and ((_fallback_clause_key(str(c["value"])), c.get("required")) in verified or contained(c))
     )]
 
 
@@ -2787,7 +2812,7 @@ def merge_scraped_and_enriched(
         source_attested=source_attested,
     )
 
-    mandatory_clauses = _grounded_clause_modalities(_dedupe_grounded_fallbacks(mandatory_clauses))
+    mandatory_clauses = _grounded_clause_modalities(_dedupe_grounded_fallbacks(mandatory_clauses, source_attested=source_attested))
     nonrequired_keys = {_fallback_clause_key(str(clause["value"])) for clause in mandatory_clauses if clause.get("required") is False}
     merged: dict[str, Any] = {
         # ── scraped fields ────────────────────────────────────────────
@@ -3157,9 +3182,24 @@ def lookup_reusable_structured_jobs(
                 },
                 config,
             )
-            if not grounded.issubset(_verified_clause_identities(merged_row)):
-                # Older caches may have grounded the text but not checked its operator.
-                continue
+            missing_grounded = grounded - _verified_clause_identities(merged_row)
+            if missing_grounded:
+                if not source_attested_skill_mode(merged_row):
+                    continue
+                # Preserve exact cache reuse when the only missing records
+                # are generated fallback duplicates that the new verified
+                # source roots supersede. Any real source/graph degradation
+                # still requires fresh enrichment.
+                old_missing = [clause for clause in cached_payload.get("mandatory_clauses") or []
+                               if isinstance(clause, dict)
+                               and str(clause.get("occurrence_id") or clause.get("clause_id") or "") in missing_grounded]
+                deduped = _dedupe_grounded_fallbacks(
+                    [*(merged_row.get("mandatory_clauses") or []), *old_missing], source_attested=True,
+                )
+                if len(old_missing) != len(missing_grounded) or missing_grounded.intersection(
+                    _verified_clause_identities({"mandatory_clauses": deduped})
+                ):
+                    continue
             if _is_semantically_blank_enrichment_row(merged_row):
                 continue
             reusable_rows[job_url] = merged_row

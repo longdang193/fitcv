@@ -26,7 +26,7 @@ from typing import Any, Mapping
 
 from fitcv.candidate import canonical_candidate_checksum, runtime_profile_value
 from fitcv.language_requirements import attested_cefr_range_levels
-from fitcv.requirement_source_blocks import source_attested_skill_mode
+from fitcv.requirement_source_blocks import exact_clause_quote, literal_skill_mention, source_attested_skill_mode
 
 
 RANKING_AI_SCORE_PROMPT_SCHEMA_VERSION = "ranking_ai_score_prompt_v2"
@@ -853,6 +853,14 @@ def build_requirement_occurrences(
                    and w[0][0] <= quote[0][0] < quote[0][1] <= w[0][1]]
         return len(matches) == 1
 
+    source_attested = source_attested_skill_mode(job)
+    source_root_quotes = [
+        quote for row in clauses
+        if row.get("occurrence_id") and row.get("source_grounding") == "verified"
+        and row.get("required") is True and not row.get("compound_child")
+        and (quote := exact_clause_quote(row, source or ""))
+    ] if source_attested else []
+
     def add_values(values: Any, category: str, default_source: str) -> None:
         if not isinstance(values, list):
             return
@@ -863,6 +871,11 @@ def build_requirement_occurrences(
                     or legacy_skill_alias(value)
                 ):
                     continue
+            elif (source_attested and default_source in {"education", "qualification", "certification"}
+                  and isinstance(value, str) and any(literal_skill_mention(quote, value) for quote in source_root_quotes)):
+                # The flat compatibility text is an exact substring of an
+                # already verified root, not an independent candidate fact.
+                continue
             elif (default_source in {"education", "qualification", "certification"}
                   and isinstance(value, str) and mandatory_clause_alias_key(value)
                   and (default_source, mandatory_clause_alias_key(value)) in standalone_structural_wordings):
@@ -920,7 +933,6 @@ def build_requirement_occurrences(
                     item["source_requirement_id"] = default_source
             raw_items.append(item)
 
-    source_attested = source_attested_skill_mode(job)
     if not source_attested:
         add_values(job.get("required_skill_entities"), "required", "required_skill")
         if not job.get("required_skill_entities"):

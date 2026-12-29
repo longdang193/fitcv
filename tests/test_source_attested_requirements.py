@@ -381,3 +381,117 @@ def test_truncated_legacy_skill_clause_remains_unknown_despite_linked_skill():
     j = job(source, [clause("analysis", "Erste Erfahrung in der Datenanalyse", kind="required_skill")],
             required_skills=["Datenanalyse"], required_skill_entities=[{"raw_text": "Datenanalyse", "canonical": "Datenanalyse", "confidence": .99}])
     assert run(j)["coverage"]["required"]["supported"] == 0
+
+
+def test_duration_upper_bound_is_not_requirement_negation_in_real_eligibility_group():
+    source = ("Das Praktikum ist nur möglich, wenn Sie aktuell immatrikuliert sind, "
+              "sich in einer Weiterbildung befinden, deren integraler Bestandteil die Absolvierung eines Praktikums ist "
+              "oder der Studienabschluss zu Beginn des Praktikums nicht länger als 6 Monate zurückliegt.")
+    j = job(source, [
+        clause("group", source, kind="education", compound_operator="OR", child_occurrence_ids=["enrolled", "training", "grad"]),
+        clause("enrolled", "Sie aktuell immatrikuliert sind", kind="education"),
+        clause("training", "sich in einer Weiterbildung befinden, deren integraler Bestandteil die Absolvierung eines Praktikums ist", kind="education"),
+        clause("grad", "der Studienabschluss zu Beginn des Praktikums nicht länger als 6 Monate zurückliegt",
+               kind="education", qualifiers={"duration": {"months": 6, "comparator": "lte"}}),
+    ])
+    assert all(c["source_grounding"] == "verified" for c in j["mandatory_clauses"])
+    assert len(build_requirement_occurrences(j)) == 4
+
+
+@pytest.mark.parametrize("comparison", ["not more than 6 months", "no more than 6 months", "not less than 2 years", "nicht länger als 6 Monate", "nicht mehr als 6 Monate"])
+def test_explicit_numeric_comparison_not_a_negated_requirement(comparison):
+    from fitcv.requirement_source_blocks import complete_group_scope
+    text = f"Enrollment or graduation {comparison} ago"
+    assert complete_group_scope(text, 0, len(text))
+    negative = f"No Python or SQL required, {comparison}"
+    assert not complete_group_scope(negative, 0, len(negative))
+
+
+def test_required_or_before_independent_optional_proposition_keeps_source_group():
+    source = "Confident in Excel or Google Sheets; Jira, Confluence, Python, or SQL skills are advantageous."
+    j = job(source, [
+        clause("group", "Confident in Excel or Google Sheets", kind="required_skill", compound_operator="OR", child_occurrence_ids=["excel", "sheets"]),
+        clause("excel", "Excel", kind="required_skill", skill="Excel"),
+        clause("sheets", "Google Sheets", kind="required_skill", skill="Google Sheets"),
+    ], required_skills=["Excel", "Google Sheets"], required_skill_entities=[{"raw_text": v, "canonical": v, "confidence": .99} for v in ("Excel", "Google Sheets")])
+    assert all(c["source_grounding"] == "verified" for c in j["mandatory_clauses"])
+    assert run(j)["coverage"]["required"]["total"] == 1
+    from fitcv.requirement_source_blocks import verified_skill_leaves
+    assert {c["occurrence_id"] for c, _ in verified_skill_leaves(j)} == {"excel", "sheets"}
+    assert all(e.get("source_requirement_id") in {"excel", "sheets"} for e in j["required_skill_entities"])
+
+
+@pytest.mark.parametrize("text,quote", [
+    ("Python or SQL; and Kubernetes", "Python or SQL"),
+    ("Python or SQL; is not required", "Python or SQL"),
+    ("Python or SQL; these skills are advantageous.", "Python or SQL"),
+    ("Python or SQL; Python skills are advantageous.", "Python or SQL"),
+    ("Python or SQL; Jira skills are required.", "Python or SQL"),
+    ("No Python or SQL required; Jira skills are advantageous.", "No Python or SQL required"),
+    ("Preferred skills:\nPython or SQL; Jira skills are advantageous.", "Python or SQL"),
+    ("Python or SQL; Jira skills are advantageous. You must hold a certificate.", "Python or SQL"),
+])
+def test_semicolon_context_still_rejects_truncated_or_nonmandatory_scope(text, quote):
+    from fitcv.requirement_source_blocks import complete_group_scope
+    start = text.index(quote)
+    assert not complete_group_scope(text, start, start + len(quote))
+
+
+def test_generated_fallback_within_verified_complete_source_is_not_second_requirement():
+    source = "Sie sind eine kreative Persönlichkeit, der es Freude bereitet, Themen aufzubereiten"
+    fallback = "Kreative Persönlichkeit, der es Freude bereitet, Themen aufzubereiten"
+    j = job(source, [clause("full", source)], qualifications=[fallback])
+    assert len(j["mandatory_clauses"]) == 1
+    assert j["mandatory_clauses"][0]["occurrence_id"] == "full"
+    assert len([r for r in build_requirement_occurrences(j) if r.category == "required"]) == 1
+
+
+def test_unverified_or_distinct_source_does_not_erase_fallback():
+    source = "Sie sind eine kreative Persönlichkeit.\nEigeninitiative."
+    j = job(source, [clause("full", "Sie sind eine kreative Persönlichkeit", "B1")],
+            qualifications=["Eigeninitiative"])
+    assert {c["value"] for c in j["mandatory_clauses"]} == {"Sie sind eine kreative Persönlichkeit", "Eigeninitiative"}
+    j = job("Sie sind eine kreative Persönlichkeit.\nSie sind eine kreative Persönlichkeit.",
+            [clause("full", "Sie sind eine kreative Persönlichkeit", "B99")],
+            qualifications=["Kreative Persönlichkeit"])
+    assert len(j["mandatory_clauses"]) == 2
+    assert j["mandatory_clauses"][0]["source_grounding"] == "unverified"
+
+
+def test_cache_reuses_verified_source_after_only_synthetic_duplicate_removed(monkeypatch, tmp_path):
+    from fitcv import enrich
+    source = "Sie sind eine kreative Persönlichkeit, der es Freude bereitet, Themen aufzubereiten"
+    fallback = "Kreative Persönlichkeit, der es Freude bereitet, Themen aufzubereiten"
+    monkeypatch.setenv("FITCV_CP_SQLITE_PATH", str(tmp_path / "source-cache.sqlite3"))
+    cfg = {"prompts": {"enrich": {"extraction": {"prompt_id": enrich.SOURCE_ATTESTED_PROMPT_ID}}}}
+    raw = {"job_url": "https://example.test/jobs/123", "title": "Analytics internship", "description": source}
+    implementation = enrich._dedupe_grounded_fallbacks
+    with monkeypatch.context() as old:
+        old.setattr(enrich, "_dedupe_grounded_fallbacks", lambda rows, **_: implementation(rows, source_attested=False))
+        cached = job(source, [clause("full", source)], qualifications=[fallback])
+    assert len(cached["mandatory_clauses"]) == 2
+    assert all(c["source_grounding"] == "verified" for c in cached["mandatory_clauses"])
+    fingerprint = enrich.build_raw_job_fingerprint(raw)["fingerprint"]
+    cached.update(raw_job_fingerprint=fingerprint, enrich_contract_fingerprint="source-v2")
+    assert enrich.load_structured_jobs([cached], cfg) == 1
+    result = enrich.lookup_reusable_structured_jobs([raw], cfg, raw_job_fingerprints={raw["job_url"]: fingerprint},
+                                                     enrich_contract_fingerprint="source-v2")
+    assert len(result[raw["job_url"]]["mandatory_clauses"]) == 1
+    assert result[raw["job_url"]]["mandatory_clauses"][0]["occurrence_id"] == "full"
+
+
+def test_scope_revision_only_changes_experimental_assessment_fingerprints(monkeypatch):
+    from fitcv import shortlist_selection, evidence
+    profile = yaml.safe_load(Path("data/candidate_profile.v2.sample.yaml").read_text(encoding="utf-8"))
+    experimental = job("Python", [clause("py", "Python", kind="required_skill", skill="Python")])
+    legacy = {key: value for key, value in experimental.items() if key != "required_skill_proof_mode"}
+    first = shortlist_selection.shortlist_assessment_job_inputs(experimental, "job")
+    legacy_first = shortlist_selection.shortlist_assessment_job_inputs(legacy, "job")
+    first_analysis = evidence.build_cv_analysis_input_fingerprint(profile, experimental, {})
+    legacy_analysis = evidence.build_cv_analysis_input_fingerprint(profile, legacy, {})
+    monkeypatch.setattr(shortlist_selection, "SOURCE_ATTESTED_SCOPE_REVISION", "scope_v1")
+    monkeypatch.setattr(evidence, "SOURCE_ATTESTED_SCOPE_REVISION", "scope_v1")
+    assert first != shortlist_selection.shortlist_assessment_job_inputs(experimental, "job")
+    assert legacy_first == shortlist_selection.shortlist_assessment_job_inputs(legacy, "job")
+    assert first_analysis["fingerprint"] != evidence.build_cv_analysis_input_fingerprint(profile, experimental, {})["fingerprint"]
+    assert legacy_analysis["fingerprint"] == evidence.build_cv_analysis_input_fingerprint(profile, legacy, {})["fingerprint"]

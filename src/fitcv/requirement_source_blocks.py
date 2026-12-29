@@ -75,16 +75,56 @@ _EXPLICIT_NONREQUIRED = re.compile(
 )
 
 
+# A negated numeric comparison is a qualifier, not a negated requirement.
+# Keep this limited to explicit bounded time quantities; do not strip arbitrary
+# negation from source text, and never apply it to a trailing continuation.
+_BOUND_COMPARISON = re.compile(
+    r"\b(?:(?:not|no)\s+(?:more|less|longer|older|fewer)\s+than|nicht\s+(?:mehr|weniger|l\u00e4nger|k\u00fcrzer|\u00e4lter)\s+als)"
+    r"\s+\d+(?:[.,]\d+)?\s+(?:months?|years?|weeks?|days?|hours?|monate[n]?|jahre[n]?|wochen?|tage[n]?|stunden?)\b",
+    re.I,
+)
+
+# A distinct optional proposition following a semicolon does not qualify the
+# preceding required clause. Require its own lexical subject and explicit
+# preference predicate; do not accept dangling, anaphoric or overlapping
+# subjects that could change the requirement's modality.
+_OPTIONAL_PROPOSITION = re.compile(
+    r";\s*(?P<subject>[^;.!?\r\n]+?)\s+(?:is|are|ist|sind)\s+"
+    r"(?:advantageous|a plus|preferred|nice to have|von vorteil|w\u00fcnschenswert)\s*[.!]?",
+    re.I,
+)
+_NONINDEPENDENT_SUBJECT = re.compile(
+    r"^(?:and|or|but|und|oder|aber|sowie|this|these|that|those|they|it|both|das|diese\w*|sie|beide\w*)\b",
+    re.I,
+)
+_SCOPE_STOPWORDS = frozenset("and or und oder the a an in with mit von der die das den dem des skills skill kenntnisse kenntnis".split())
+
+
+def _independent_optional_suffix(quote: str, suffix: str) -> bool:
+    match = _OPTIONAL_PROPOSITION.fullmatch(suffix)
+    if not match:
+        return False
+    subject = match["subject"].strip()
+    if not subject or _NONINDEPENDENT_SUBJECT.match(subject):
+        return False
+    quote_terms = set(re.findall(r"\w+", quote.casefold())) - _SCOPE_STOPWORDS
+    subject_terms = set(re.findall(r"\w+", subject.casefold())) - _SCOPE_STOPWORDS
+    return bool(subject_terms and not quote_terms.intersection(subject_terms))
+
+
 def complete_group_scope(source: str, start: int, end: int) -> bool:
     """A top-level fresh group must cite the complete local requirement."""
     context = source_clause_context(source, start, end)
     prefix = strip_source_bullet(context.prefix)
     suffix = context.suffix.strip()
     quote = source[start:end]
+    separate_optional = _independent_optional_suffix(quote, suffix)
+    modality_text = _BOUND_COMPARISON.sub(" ", quote) + (" " if separate_optional else " " + suffix)
     return (not prefix or bool(_REQUIRED_HEADING.fullmatch(prefix))) and (
         suffix in {"", ".", "!", ";"} or suffix.startswith(". ") or quote.rstrip().endswith((".", "!"))
-    ) and not _EXPLICIT_NONREQUIRED.search(quote + " " + suffix) and not context.unsafe_wrapped_scope(
-        required=True, terminated=quote.rstrip().endswith((".", "!")) or suffix in {".", "!"}
+        or separate_optional
+    ) and not _EXPLICIT_NONREQUIRED.search(modality_text) and not context.unsafe_wrapped_scope(
+        required=True, terminated=quote.rstrip().endswith((".", "!")) or suffix in {".", "!"} or separate_optional
     )
 
 # Heading-only zoning is deliberately conservative, advisory, and cheap.
@@ -142,6 +182,7 @@ def unquoted_candidate_block_ids(source: str, clauses: list[dict]) -> list[str]:
 
 # Explicit, persisted opt-in mode. Legacy enrichment remains compatible.
 SOURCE_ATTESTED_SKILL_MODE = "source_attested_projection_v1"
+SOURCE_ATTESTED_SCOPE_REVISION = "scope_v2"
 
 
 def source_attested_skill_mode(job) -> bool:
