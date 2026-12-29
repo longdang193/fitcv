@@ -883,7 +883,7 @@ def test_load_run_structured_jobs_writes_sqlite_rows(
                     "expected_level": "b2",
                     "extraction_status": "complete",
                     "evidence": ["German B2"],
-                    "extraction_version": "language-requirement-extraction-v1",
+                    "extraction_version": "language-requirement-extraction-v2",
                 }
             ],
             "required_skills": ["SQL", "Python"],
@@ -2601,7 +2601,7 @@ def test_structured_normalization_emits_actual_location_and_language_requirement
             "requirement_type": "preferred",
             "extraction_status": "complete",
             "evidence": [{"source_field": "description", "text": "English preferred"}],
-            "extraction_version": "language-requirement-extraction-v1",
+            "extraction_version": "language-requirement-extraction-v2",
         },
         {
             "language": "German",
@@ -2609,7 +2609,7 @@ def test_structured_normalization_emits_actual_location_and_language_requirement
             "requirement_type": "required",
             "extraction_status": "complete",
             "evidence": [{"source_field": "description", "text": "German B2 required"}],
-            "extraction_version": "language-requirement-extraction-v1",
+            "extraction_version": "language-requirement-extraction-v2",
         },
     ]
     assert "python" in result["required_skills_canonical"]
@@ -2653,7 +2653,7 @@ def test_structured_normalization_reduces_duplicate_languages_deterministically(
             "evidence": [
                 {"source_field": "description", "text": "German preferred"},
             ],
-            "extraction_version": "language-requirement-extraction-v1",
+            "extraction_version": "language-requirement-extraction-v2",
         },
         {
             "language": "German",
@@ -2663,7 +2663,7 @@ def test_structured_normalization_reduces_duplicate_languages_deterministically(
             "evidence": [
                 {"source_field": "title", "text": "German C1"},
             ],
-            "extraction_version": "language-requirement-extraction-v1",
+            "extraction_version": "language-requirement-extraction-v2",
         }
     ]
 
@@ -2738,7 +2738,7 @@ def test_enrich_contract_fingerprint_includes_location_and_language_versions() -
         "actual-location-extraction-v1"
     )
     assert result["payload"]["language_requirement_extraction_version"] == (
-        "language-requirement-extraction-v1"
+        "language-requirement-extraction-v2"
     )
 
 

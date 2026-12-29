@@ -27,7 +27,8 @@ from typing import Any, Callable, Literal, TypedDict, cast
 
 from fitcv.contracts import is_suppressed_mandatory_alias, suppressed_mandatory_clause_aliases
 from fitcv.language_requirements import (
-    canonical_language_name, explicit_language_level, language_alternative_group, qualitative_language_level,
+    attested_cefr_range_is_preferred, attested_cefr_range_minimum, canonical_language_name, explicit_language_level,
+    has_language_alternative, language_alternative_group, qualitative_language_level,
 )
 
 FactorId = Literal["location_fit", "language_fit"]
@@ -39,9 +40,9 @@ LanguageSource = Literal["native", "level", "read_write_speak", "unknown"]
 
 ELIGIBILITY_POLICY_VERSION = "eligibility-v1"
 ACTUAL_LOCATION_EXTRACTION_VERSION = "actual-location-extraction-v1"
-LANGUAGE_REQUIREMENT_EXTRACTION_VERSION = "language-requirement-extraction-v1"
+LANGUAGE_REQUIREMENT_EXTRACTION_VERSION = "language-requirement-extraction-v2"
 LOCATION_FIT_EVALUATOR_VERSION = "location-fit-evaluator-v1"
-LANGUAGE_FIT_EVALUATOR_VERSION = "language-fit-evaluator-v3"
+LANGUAGE_FIT_EVALUATOR_VERSION = "language-fit-evaluator-v4"
 LOCATION_FIT_NORMALIZER_VERSION = "location-fit-normalizer-v1"
 LANGUAGE_FIT_NORMALIZER_VERSION = "language-fit-normalizer-v1"
 
@@ -494,6 +495,9 @@ def _verified_expected_language_level(row: dict[str, Any], language: str) -> str
     evidence = row.get("evidence")
     if not evidence:
         return expected  # legacy typed requirements with no source quote
+    minimum = attested_cefr_range_minimum(evidence, language)
+    if minimum is not None:
+        return minimum
     levels = [level for level in _LEVEL_ORDER if level != "native" and explicit_language_level(evidence, language, level)]
     if len(levels) == 1:
         return levels[0]
@@ -515,6 +519,8 @@ def _language_truth(
         requirement_type = "unspecified"
     language = canonical_language_name(requirement.get("language", ""))
     expected_level = _verified_expected_language_level(requirement, language)
+    if attested_cefr_range_is_preferred(requirement.get("evidence"), language):
+        requirement_type = "preferred"
     extraction_status = _comparison_key(requirement.get("extraction_status", "unknown"))
     if extraction_status != "complete" or not language:
         return "unknown", requirement_type, language
@@ -578,7 +584,12 @@ def _group_language_truths(requirements: list[Any], context: CandidateFitContext
         for index in sorted(group):
             row = rows[index]
             truth, requirement_type, language = _language_truth(row, context)
-            if index in ambiguous:
+            if index in ambiguous or (
+                len(group) == 1 and truth == "unmet"
+                and has_language_alternative(row.get("evidence"), language)
+            ):
+                # A source disjunction requires an assessed peer; do not make
+                # an omitted/ambiguously grouped alternative a confirmed gap.
                 truth = "unknown"
             members.append({
                 "language": language,

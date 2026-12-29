@@ -62,6 +62,8 @@ from fitcv.llm_runtime import (
 )
 from fitcv.normalize import get_enrichment_source_description
 from fitcv.language_requirements import (
+    attested_cefr_range_is_preferred,
+    attested_cefr_range_minimum,
     canonical_language_name,
     explicit_language_level,
     is_language_skill_fragment,
@@ -1471,10 +1473,20 @@ def _canonical_language_requirements(value: Any, *, source_description: str = ""
         requirement_type = requirement_type_raw if is_valid_type else "unspecified"
         expected_level = expected_level_raw if is_valid_level else "unspecified"
         qualitative = qualitative_language_level(evidence, language)
+        range_minimum = attested_cefr_range_minimum(evidence, language)
+        if range_minimum is not None:
+            # The exact source quote, not the model's scalar or range string,
+            # provides a conservative lower threshold for ranking.
+            expected_level = range_minimum
+            is_valid_level = True
+            if attested_cefr_range_is_preferred(evidence, language):
+                requirement_type = "preferred"
+                is_valid_type = True
         # Do not silently convert qualitative proficiency into an exact CEFR
         # threshold on the model's authority alone. The evaluator can treat
         # the source wording conservatively without fabricating a level.
-        if expected_level not in {"unspecified", "native"} and not explicit_language_level(evidence, language, expected_level):
+        if (range_minimum is None and expected_level not in {"unspecified", "native"}
+                and not explicit_language_level(evidence, language, expected_level)):
             expected_level = "unspecified"
             is_valid_level = is_valid_level and qualitative != "unspecified"
         if expected_level == "native" and qualitative != "native":

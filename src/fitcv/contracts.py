@@ -25,6 +25,7 @@ from dataclasses import dataclass
 from typing import Any, Mapping
 
 from fitcv.candidate import canonical_candidate_checksum, runtime_profile_value
+from fitcv.language_requirements import attested_cefr_range_levels
 
 
 RANKING_AI_SCORE_PROMPT_SCHEMA_VERSION = "ranking_ai_score_prompt_v2"
@@ -726,6 +727,38 @@ def is_suppressed_mandatory_alias(
             ):
                 continue
             return True
+    if language and language_name:
+        # A scalar lower threshold derived from a quoted range is still the
+        # same requirement, not an independent flat language fact. Preserve
+        # exact source-witness suppression when a typed child retains the
+        # whole range (e.g. German B2/C1, canonical expected_level=b2).
+        # Never widen matching to a different range, language, or source.
+        flat_range = attested_cefr_range_levels(flat_spans, str(language_name))
+        if flat_range and level.casefold() in {"", "unspecified", *flat_range}:
+            seen: set[int] = set()
+            for group in aliases.values():
+                for alias in group:
+                    clause = alias.clause
+                    if id(clause) in seen:
+                        continue
+                    seen.add(id(clause))
+                    # An OR parent between levels of this same language is
+                    # itself a range, not an alternative to the language.
+                    # Only suppress an actual child occurrence here.
+                    if clause.get("compound_child") is not True or clause.get("compound_operator"):
+                        continue
+                    if record.get("occurrence_id") and record.get("occurrence_id") != clause.get("occurrence_id"):
+                        continue
+                    if qualifiers and qualifiers != clause.get("qualifiers"):
+                        continue
+                    if not all(
+                        any(_same_alias_witness(span, witness) for witness in alias.witnesses)
+                        for span in flat_spans
+                        if _span_offsets(span) is not None or span.get("text")
+                    ):
+                        continue
+                    if attested_cefr_range_levels(_source_spans(clause), str(language_name)) == flat_range:
+                        return True
     return False
 
 
