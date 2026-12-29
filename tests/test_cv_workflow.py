@@ -477,6 +477,21 @@ def test_failed_regeneration_keeps_attempt_usage_and_packet_guard_separate(tmp_p
     assert saved["last_attempt_error_facts"] == {
         "prompt_id": "cv_workflow.compose.v1", "prompt_bytes": 700000, "limit_bytes": 655360,
     }
+    from fitcv.pipeline import _adapt_cv_workflow_result
+
+    adapted = _adapt_cv_workflow_result(second, fit_classification="strong")
+    assert adapted["status"] == "review_required"
+    assert adapted["markdown_final"] == first["cv_markdown"]
+    assert adapted["error"] is None  # The retained artifact itself is still usable.
+    assert adapted["cv_generation_reuse_status"] == "retained_prior_artifact"
+    assert adapted["last_attempt_failure"] == {
+        "status": "generation_failed", "code": "proof_packet_too_large",
+        "facts": saved["last_attempt_error_facts"], "attempt_id": saved["last_attempt_id"],
+    }
+    # A subsequent reuse is not a new failed regeneration.
+    reused = runtime.run_cv_workflow(**kwargs)
+    assert reused["reused"] is True
+    assert "last_attempt_failure" not in _adapt_cv_workflow_result(reused, fit_classification="strong")
 
 
 def test_markdown_and_pending_pdf_are_persisted_before_renderer(tmp_path, monkeypatch) -> None:

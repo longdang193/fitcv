@@ -2521,6 +2521,7 @@ def test_direct_generation_rejects_mismatched_job_or_profile_provenance(
     [("production", "review_required", False), ("production", "accepted", False)],
 )
 @pytest.mark.parametrize("required_note", [False, True])
+@pytest.mark.parametrize("retained_artifact", [False, True])
 @patch("fitcv.pipeline.parse_jobs_file")
 @patch("fitcv.pipeline.load_config")
 def test_run_pipeline_routes_through_agentic_late_stage_when_enabled(
@@ -2551,6 +2552,7 @@ def test_run_pipeline_routes_through_agentic_late_stage_when_enabled(
     workflow_outcome: str,
     incumbent_selected: bool,
     required_note: bool,
+    retained_artifact: bool,
 ) -> None:
     class _Reporter:
         def __init__(self) -> None:
@@ -2697,6 +2699,9 @@ def test_run_pipeline_routes_through_agentic_late_stage_when_enabled(
             "render_acceptance": {"render_status": "failed", "page_fit_status": "unresolved"},
             "warnings": ["Human review required"] if workflow_outcome == "review_required" else [],
             "application_requirements": [routine_note, material_note] if required_note else [routine_note],
+            **({"prior_artifact_retained": True, "last_attempt_error_code": "proof_packet_too_large",
+                "last_attempt_error_facts": {"prompt_id": "cv_workflow.compose.v3", "prompt_bytes": 700000, "limit_bytes": 655360}}
+               if retained_artifact else {}),
         },
     ) as mock_cv_workflow, patch(
         "fitcv.pipeline.analyze_ranked_job",
@@ -2759,6 +2764,12 @@ def test_run_pipeline_routes_through_agentic_late_stage_when_enabled(
         assert stored_version["cv_markdown"] == "# Workflow-native CV\n## Summary\nGrounded content\n"
         assert stored_version["cv_structured_json"] is None
         assert stored_version["generation_status"] == expected_status
+        if retained_artifact:
+            assert stored_version["cv_generation_reuse_status"] == "retained_prior_artifact"
+            failure = json.loads(stored_version["quality_warnings_json"])["last_attempt_failure"]
+            assert failure == {"status": "generation_failed", "code": "proof_packet_too_large",
+                               "facts": {"prompt_id": "cv_workflow.compose.v3", "prompt_bytes": 700000, "limit_bytes": 655360}}
+            assert result["cv_generation_debug_records"][0]["last_attempt_failure"] == failure
         assert result["cv_generation_debug_records"][0]["status"] == (
             "accepted" if workflow_outcome == "accepted" else expected_status
         )

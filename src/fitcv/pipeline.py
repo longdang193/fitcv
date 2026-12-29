@@ -3005,6 +3005,25 @@ def _adapt_cv_workflow_result(
         }
     if status in {"accepted", "pdf_failed"}:
         validation["valid"] = True
+    retained_attempt = None
+    if workflow_result.get("prior_artifact_retained") is True and not workflow_result.get("reused"):
+        # Artifact validity and the current execution outcome are independent.
+        # Only bounded, typed diagnostic facts may cross the persistence boundary.
+        code = "proof_packet_too_large" if workflow_result.get("last_attempt_error_code") == "proof_packet_too_large" else "later_attempt_failed_preserved_previous"
+        raw_facts = workflow_result.get("last_attempt_error_facts")
+        facts = {}
+        if code == "proof_packet_too_large" and isinstance(raw_facts, dict):
+            for key in ("prompt_bytes", "limit_bytes"):
+                value = raw_facts.get(key)
+                if isinstance(value, int) and not isinstance(value, bool) and value >= 0:
+                    facts[key] = value
+            prompt_id = raw_facts.get("prompt_id")
+            if isinstance(prompt_id, str) and re.fullmatch(r"[A-Za-z0-9_.-]{1,128}", prompt_id):
+                facts["prompt_id"] = prompt_id
+        retained_attempt = {"status": "generation_failed", "code": code, "facts": facts}
+        attempt_id = workflow_result.get("last_attempt_id")
+        if isinstance(attempt_id, str) and re.fullmatch(r"[a-f0-9]{32}", attempt_id):
+            retained_attempt["attempt_id"] = attempt_id
     return {
         "status": status,
         "markdown_native": True,
@@ -3030,7 +3049,11 @@ def _adapt_cv_workflow_result(
         "render_acceptance": dict(workflow_result.get("render_acceptance") or {}),
         "page_fit_status": (workflow_result.get("render_acceptance") or {}).get("page_fit_status"),
         "cv_generation_input_fingerprint": workflow_result.get("input_fingerprint"),
-        "cv_generation_reuse_status": "reused_artifact" if workflow_result.get("reused") else "fresh_compute",
+        "cv_generation_reuse_status": (
+            "retained_prior_artifact" if retained_attempt is not None
+            else "reused_artifact" if workflow_result.get("reused") else "fresh_compute"
+        ),
+        **({"last_attempt_failure": retained_attempt} if retained_attempt is not None else {}),
         "error": (
             {
                 "stage": "cv_workflow",
@@ -6702,8 +6725,9 @@ def run_pipeline(
                 or build_reuse_decision(
                     decision=cv_generation_reuse_status,
                     reason_code=(
-                        "stage_reuse_disabled"
-                        if not cv_generation_reuse_enabled
+                        "later_attempt_failed_preserved_previous"
+                        if cv_generation_reuse_status == "retained_prior_artifact"
+                        else "stage_reuse_disabled" if not cv_generation_reuse_enabled
                         else "fresh_compute_required"
                     ),
                     fingerprint=cv_generation_input_fingerprint,
@@ -6749,6 +6773,11 @@ def run_pipeline(
             if assessments:
                 envelope = json.loads(str(version.get("quality_warnings_json") or "{}"))
                 envelope.update(application_fields)
+                version["quality_warnings_json"] = json.dumps(envelope, sort_keys=True)
+            retained_attempt = canonical_result.get("last_attempt_failure")
+            if isinstance(retained_attempt, dict):
+                envelope = json.loads(str(version.get("quality_warnings_json") or "{}"))
+                envelope["last_attempt_failure"] = retained_attempt
                 version["quality_warnings_json"] = json.dumps(envelope, sort_keys=True)
             version["generation_status"] = (
                 "generated" if canonical_status == "accepted" else canonical_status
@@ -6918,6 +6947,7 @@ def run_pipeline(
                 "generated_at": version.get("generated_at"),
                 "fit_classification": fit,
                 "cv_generation_reuse_status": cv_generation_reuse_status,
+                **({"last_attempt_failure": retained_attempt} if isinstance(retained_attempt, dict) else {}),
                 "cv_generation_input_fingerprint": cv_generation_input_fingerprint,
                 "trace_id": str(canonical_result.get("trace_id") or "").strip() or None,
                 "reuse_decision": reuse_decision,
@@ -7402,7 +7432,7 @@ def run_pipeline(
             )
             if reuse_fingerprint:
                 generation_result["cv_generation_input_fingerprint"] = reuse_fingerprint
-            if not cv_generation_reuse_enabled:
+            if not cv_generation_reuse_enabled and not generation_result.get("last_attempt_failure"):
                 generation_result["cv_generation_reuse_status"] = "reuse_disabled"
             generation_result["run_job_id"] = str(job.get("run_job_id") or "").strip() or None
             status = str(generation_result.get("status") or "generation_failed")
