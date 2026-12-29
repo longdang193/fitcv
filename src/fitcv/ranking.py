@@ -16,7 +16,7 @@ lifecycle:
 """
 
 import re
-from typing import Any
+from typing import Any, Mapping
 
 from fitcv.candidate import canonicalize_role_title, infer_role_family
 from fitcv.ranking_contract import (
@@ -52,6 +52,78 @@ def _canonical_role_family(value: str | None, config: dict[str, Any] | None = No
                      "business analytics": "analytics", "business_analytics": "analytics",
                      "business intelligence": "analytics", "business_intelligence": "analytics"}
     return known_aliases.get(canonical, canonical)
+
+# Explicit new-degree, school-leaver or vocational-training pathways, not
+# an incidental mention of training in an ordinary employment description.
+_TRAINING_TRACK_TITLE = re.compile(
+    r"^\s*(?:20\d{2}\s*[-:/]?\s*)?(?:abiturientenprogramm|fos[- ]praktik\w*|"
+    r"dualer?\s+student\w*|duales studium|dual study program(?:me)?|"
+    r"berufsbegleitende\w*[: ]+r?\s*student\w*|werde fachinformatiker\w*|"
+    r"ausbildung zum|ausbildung zur)\b",
+    re.IGNORECASE,
+)
+_GRADUATE_TRACK_TITLE = re.compile(
+    r"\b(?:master(?:studium|and\w*)?|m\.?\s*sc\.?|mba|phd|doctorat\w*)\b", re.IGNORECASE,
+)
+_TERTIARY_STUDY = re.compile(r"\b(?:bachelor|master|phd|doctorate)\b", re.IGNORECASE)
+
+
+def junior_training_track_context(profile: Mapping[str, Any]) -> dict[str, str] | None:
+    """Retain the actual candidate facts supporting a pathway relevance hint."""
+    preferences = profile.get("search_preferences") or profile.get("preferences") or {}
+    if (str(preferences.get("seniority_target") or "").casefold() != "junior"
+            or not (preferences.get("target_role") or preferences.get("role_families"))
+            or _TRAINING_TRACK_TITLE.search(str(preferences.get("target_role") or ""))):
+        return None
+    degree = next((str(row.get("degree") or "") for row in profile.get("education") or []
+                   if isinstance(row, Mapping) and _TERTIARY_STUDY.search(str(row.get("degree") or ""))), "")
+    if not degree:
+        return None
+    return {"recorded_tertiary_studies": degree, "seniority_target": "junior"}
+
+
+def training_track_ranking_context(
+    job: Mapping[str, Any], candidate_context: Mapping[str, str] | None,
+) -> dict[str, Any] | None:
+    """Source-backed soft relevance context, never a screening requirement."""
+    if not candidate_context:
+        return None
+    title = str(job.get("title") or job.get("job_title") or "")
+    if _GRADUATE_TRACK_TITLE.search(title):
+        return None  # do not label a stated postgraduate pathway undergraduate
+    if match := _TRAINING_TRACK_TITLE.search(title):
+        source_field, source_excerpt = "title", match.group(0).strip()
+    elif re.search(r"\b(?:werkstudent\w*|working student|praktikant\w*|intern(?:ship)?)\b", title, re.IGNORECASE):
+        return None  # conflicting contract metadata cannot override an employment title
+    elif match := re.search(r"^\s*(?:duales studium|berufsausbildung)\s*$",
+                            str(job.get("contract_type") or ""), re.IGNORECASE):
+        source_field, source_excerpt = "contract_type", match.group(0).strip()
+    else:
+        return None
+    return {
+        "pathway": "new_degree_or_vocational_training",
+        "source_field": source_field,
+        "source_excerpt": source_excerpt,
+        "candidate_context": dict(candidate_context),
+        "ranking_guidance": (
+            "Assess this study/training pathway separately from junior employment. "
+            "Technical skill overlap alone does not establish strong role fit for this pathway. "
+            "Willingness to pursue another track is unknown; do not infer ineligibility or hard-reject."
+        ),
+    }
+
+
+def _resolved_job_role_family(
+    job_title: str | None, job_family: str | None, config: dict[str, Any] | None,
+) -> str:
+    """Use known title evidence to recover an unrecognized enriched family."""
+    resolved = _canonical_role_family(
+        infer_role_family(job_title, explicit_family=job_family, config=config), config
+    )
+    title_family = _canonical_role_family(infer_role_family(job_title, config=config), config)
+    known = {"analytics", "data_science", "data_engineering", "ml_engineering"}
+    return title_family if resolved not in known and title_family in known else resolved
+
 
 def _domain_neighbors(config: dict[str, Any] | None = None) -> dict[str, frozenset[str]]:
     raw_neighbors = (config or {}).get("domain_neighbors")
@@ -258,15 +330,7 @@ def compute_title_relevance(
         return 0.5
 
     target_family = infer_role_family(candidate_target_role, config=config)
-    resolved_job_family = _canonical_role_family(
-        infer_role_family(job_title, explicit_family=job_family, config=config), config
-    )
-    # Canonical title evidence can recover a known role when the enriched
-    # explicit family is an unrecognized/free-text taxonomy value.
-    title_family = infer_role_family(job_title, config=config)
-    known_families = {"analytics", "data_science", "data_engineering", "ml_engineering"}
-    if resolved_job_family not in known_families and title_family in known_families:
-        resolved_job_family = str(title_family)
+    resolved_job_family = _resolved_job_role_family(job_title, job_family, config)
     target_family = _canonical_role_family(target_family, config)
     preferred = {_canonical_role_family(value, config) for value in preferred_role_families or []}
     neighbors = _role_family_neighbors(config)
@@ -376,7 +440,9 @@ def compute_declared_preference_fit_details(
         }
 
     canonical_domain = _canonical_domain(str(job.get("domain") or ""), config)
-    canonical_role_family = _canonical_role_family(str(job.get("job_family") or ""), config)
+    canonical_role_family = _resolved_job_role_family(
+        str(job.get("title") or job.get("job_title") or ""), str(job.get("job_family") or ""), config
+    )
     domain_score, domain_match_type = _preference_dimension_score_with_neighbors(
         job_value=canonical_domain,
         preferred_values=[value for value in pref_domains if value],
