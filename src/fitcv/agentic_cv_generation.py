@@ -799,8 +799,9 @@ def build_cv_content_plan(
     support_by_evidence: dict[str, list[str]] = {}
     requirement_groups: dict[str, str] = {}
     source_attested = source_attested_skill_mode(job)
+    selected_evidence_ids = [str(item.get("evidence_id") or item.get("claim_id") or "") for item in evidence]
     root_summaries, leaf_links, root_of = generation_requirement_support(
-        analysis_record, job, [str(item.get("evidence_id") or item.get("claim_id") or "") for item in evidence],
+        analysis_record, job, selected_evidence_ids,
     ) if source_attested else ([], {}, {})
     for occurrence_id, evidence_ids in leaf_links.items():
         requirement_groups[occurrence_id] = root_of[occurrence_id]
@@ -889,6 +890,16 @@ def build_cv_content_plan(
             "evidence_id": str(item.get("evidence_id") or item.get("claim_id") or "").strip(),
             "reason": "space_budget_exceeded",
         })
+
+    approved_evidence_ids = [str(item["evidence_id"]) for item in approved_claims]
+    # The source-attested proof used to choose candidates is not necessarily
+    # the proof retained under section budgets. Reassess the exact retained
+    # IDs, retaining alternative paths where sufficient, without changing
+    # Stage 5 candidate coverage or individual leaf claim provenance.
+    if source_attested and set(approved_evidence_ids) != set(selected_evidence_ids):
+        root_summaries, _, _ = generation_requirement_support(
+            analysis_record, job, approved_evidence_ids,
+        )
 
     baseline_records = {
         key: deepcopy(profile.get(key) or [])
@@ -1014,7 +1025,6 @@ def build_cv_content_plan(
         for section, rows in section_records.items()
         if rows
     }
-    approved_evidence_ids = [str(item["evidence_id"]) for item in approved_claims]
     record_bullet_budgets = {
         section: [
             {
@@ -1091,7 +1101,7 @@ def build_cv_content_plan(
             ),
             "sources": audit_sources,
             "analysis_input_fingerprint": str(analysis_record.get("analysis_input_fingerprint") or ""),
-            "selected_evidence_ids": [str(item.get("evidence_id") or item.get("claim_id") or "") for item in evidence],
+            "selected_evidence_ids": selected_evidence_ids,
             "approved_evidence_ids": list(approved_evidence_ids),
             "selected_record_ids": selected_record_ids,
             "unsupported_requirement_refs": [item["requirement"] for item in unsupported if item["requirement"]],
