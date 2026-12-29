@@ -10,6 +10,7 @@ from typing import Any
 from fitcv.contracts import job_language_requirements
 from fitcv.fit_factors import _verified_expected_language_level
 from fitcv.language_requirements import (
+    attested_cefr_range_levels,
     canonical_language_name,
     language_only_requirement_wording,
     qualitative_language_level,
@@ -20,7 +21,7 @@ _CEFR = re.compile(r"(?<!\w)[abc][12](?!\w)", re.I)
 _NEGATION = re.compile(
     r"\b(?:not|no|without|kein\w*|nicht|ohne)\b", re.I,
 )
-_OPTIONAL = re.compile(r"\b(?:preferred|optional|ideally|desirable|nice to have|"
+_OPTIONAL = re.compile(r"\b(?:preferred|optional|ideally|desirable|advantageous|a plus|nice to have|"
                        r"wünschenswert|idealerweise|von vorteil)\b", re.I)
 
 
@@ -49,6 +50,66 @@ def exact_description_quotes(
     return tuple(sorted(set(result)))
 
 
+# Source spans can be literally correct but clip a negation, certificate,
+# adjacent required skill, or an alternative. Inspect the containing clause,
+# not the whole job description or an arbitrary window of characters.
+_CLAUSE_BOUNDARY = re.compile(r"[.!?;](?:\s+|$)|\n")
+_BULLET = re.compile(r"^\s*(?:[-*\u2022\u25aa\u25cf]|\d+[.)])\s*")
+_SCOPE_HEADING = re.compile(r"(?:required(?: qualifications| requirements| skills)?|requirements|qualifications|mandatory|anforderungen|qualifikationen|dein profil|ihr profil|your profile|language(?: skills| requirements)?|sprachkenntnisse|sprachkompetenz|sprachanforderungen)\s*:", re.I)
+_OPTIONAL_HEADING = re.compile(r"(?:preferred(?: qualifications| requirements| skills)?|optional|desirable|nice to have|w\u00fcnschenswert|idealerweise|von vorteil)\s*:?", re.I)
+
+
+def _quote_context_matches(quote: str, source: str, language: str, modality: str) -> bool:
+    start = source.index(quote)  # unique exact quote checked by caller
+    end = start + len(quote)
+    before = _CLAUSE_BOUNDARY.split(source[:start])[-1]
+    after = "" if quote.rstrip().endswith((".", ";", "!", "?")) else _CLAUSE_BOUNDARY.split(source[end:], maxsplit=1)[0]
+    before = _BULLET.sub("", before).strip().strip("*").strip()
+    after = after.strip().rstrip(".!?;").strip()
+    # A preceding section's modality also covers its subsequent bullets.
+    if modality == "required":
+        previous_lines = source[:source.rfind("\n", 0, start) + 1].splitlines()
+        for previous in reversed(previous_lines):
+            previous = previous.strip()
+            if not previous or _BULLET.match(previous):
+                continue
+            if _OPTIONAL_HEADING.fullmatch(previous):
+                return False
+            break
+    if _SCOPE_HEADING.fullmatch(before) or (modality == "preferred" and _OPTIONAL_HEADING.fullmatch(before)):
+        before = ""
+    # Positive AND-enumeration: a complete language member can be separate
+    # from an earlier skill. Do not cross a negation, optional marker, or OR,
+    # nor accept a clipped qualification after the language phrase itself.
+    if (re.search(r"\b(?:and|und|sowie)\s*$", before, re.I)
+            and not _NEGATION.search(before) and not _OPTIONAL.search(before)
+            and not re.search(r"\b(?:or|oder)\b", before, re.I)
+            and language_only_requirement_wording(quote, language, allow_coordinated=True)):
+        before = ""
+    # A wrapped qualifier immediately adjoining the quote is still in
+    # scope, even when a scraper inserted a newline within the clause.
+    if not after and not quote.rstrip().endswith((".", ";", "!", "?")):
+        continuation = source[end:].lstrip(" \t\r\n")
+        if re.match(r"(?:and|und|or|oder|certificate|zertifikat|proof|nachweis|with|without|minimum|mindestens|not required|nicht erforderlich)\b", continuation, re.I):
+            return False
+    if not before and not after:
+        # In a complete OR group the same full language quote may attest
+        # multiple members; its already-frozen factor remains authoritative.
+        return not bool(re.match(r"^\s*(?:not required|not necessary|nicht erforderlich)\b", source[end:], re.I))
+    expanded = " ".join(part for part in (before, quote, after) if part)
+    if _NEGATION.search(expanded) or (modality == "required" and _OPTIONAL.search(expanded)):
+        return False
+    # Recognize simple affirmative language grammar around a clipped source
+    # phrase, but never absorb an unrelated noun, compound, or new level.
+    expanded = re.sub(r"\b(?:is|are) required\b", "required", expanded, flags=re.I)
+    quoted_level = _verified_expected_language_level({"evidence": [quote]}, language)
+    expanded_level = _verified_expected_language_level({"evidence": [expanded]}, language)
+    return (language_only_requirement_wording(expanded, language, allow_coordinated=True)
+            and quoted_level == expanded_level
+            and attested_cefr_range_levels([expanded], language) == attested_cefr_range_levels([quote], language)
+            and qualitative_language_level(expanded, language) == qualitative_language_level(quote, language))
+
+
 def _language_identity(row: Mapping[str, Any], source: str) -> tuple[Any, ...] | None:
     language = canonical_language_name(row.get("language"))
     modality = row.get("requirement_type")
@@ -56,7 +117,8 @@ def _language_identity(row: Mapping[str, Any], source: str) -> tuple[Any, ...] |
     quotes = exact_description_quotes(evidence, source)
     if not language or modality not in ("required", "preferred") or not quotes:
         return None
-    if any(_NEGATION.search(quote) or (modality == "required" and _OPTIONAL.search(quote)) for quote in quotes):
+    if any(_NEGATION.search(quote) or (modality == "required" and _OPTIONAL.search(quote))
+           or not _quote_context_matches(quote, source, language, modality) for quote in quotes):
         return None
     expected = _verified_expected_language_level(dict(row), language)
     qualitative = qualitative_language_level(evidence, language)
@@ -131,8 +193,15 @@ def _qualifiers_match(qualifiers: Mapping[str, Any], key: tuple[Any, ...], wordi
             return False
         if level not in {"unspecified", "native"}:
             levels.add(level)
-    if levels != ({expected} if expected != "unspecified" and expected != "native" else set()):
-        return False
+    expected_levels = {expected} if expected not in {"unspecified", "native"} else set()
+    if levels != expected_levels:
+        # Preserve the frozen factor's minimum only for the same directly
+        # attested CEFR range. A different or disconnected range is not an alias.
+        source_range = attested_cefr_range_levels(key[4], language)
+        wording_range = attested_cefr_range_levels(wording, language)
+        if not (source_range and source_range == wording_range and source_range[0] == expected
+                and levels == set(source_range)):
+            return False
     value = qualifiers.get("qualitative_level") or qualitative_language_level(wording, language)
     return value == qualitative
 

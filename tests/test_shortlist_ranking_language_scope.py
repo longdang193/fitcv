@@ -156,3 +156,111 @@ def test_distinct_language_or_group_counts_once_and_optional_stays_preferred():
     preferred = next(row for row in coverage["ranking_only_language"] if row["requirement_type"] == "preferred")
     assert len(preferred["occurrences"]) == 1 and preferred["occurrences"][0]["source_category"] == "preferred"
     assert coverage["required"]["total"] == coverage["preferred"]["total"] == 0
+
+
+def test_attested_cefr_range_delegates_typed_and_flat_aliases_once():
+    job = _job()
+    source = "Required: German B2/C1.\nPython is used for analysis."
+    job.update(description_cleaned=source, language_requirements=[_language("German", "b2", "German B2/C1")],
+               mandatory_clauses=[_clause("German B2/C1", source, qualifiers={"language": "German", "expected_level": "b2"})])
+    _attach_factor(job)
+    coverage = _coverage(job)
+    assert coverage["required"]["total"] == 1
+    assert len(coverage["ranking_only_language"][0]["occurrences"]) == 2
+
+
+@pytest.mark.parametrize("source", ["No German B2 required.", "German B2 certificate and Python are required.",
+    "German B2 is not required.", "German B2 or Python is required.", "Optional: German B2."])
+def test_source_context_must_attest_complete_positive_language_requirement(source):
+    job = _job()
+    job.update(description_cleaned=source, mandatory_clauses=[_clause("German B2", source)])
+    _attach_factor(job)
+    coverage = _coverage(job)
+    assert "ranking_only_language" not in coverage
+    assert next(row for row in coverage["states"] if row["occurrence_id"] == "lang-1")["category"] == "required"
+
+
+def test_stage5_language_proof_filtered_by_occurrence_not_shared_evidence_id():
+    job = _job()
+    coverage = _coverage(job)
+    lang = next(row for row in coverage["states"] if row["occurrence_id"] == "lang-1")
+    core = next(row for row in coverage["states"] if row["category"] == "required")
+    ref = {"evidence_id": "shared", "content_hash": "hash", "support_status": "supported", "qualifier_status": "supported"}
+    evidence = [{**ref, "occurrence_id": lang["occurrence_id"], "requirement_id": lang["occurrence_id"]},
+                {**ref, "occurrence_id": core["occurrence_id"], "requirement_id": core["occurrence_id"]},
+                {**ref, "evidence_id": "language-only", "requirement_id": lang["occurrence_id"]}]
+    actual, qualifiers, _, _, projected = _stage5_evidence_payload({**job, "coverage": coverage}, evidence)
+    assert actual == [evidence[1]] and qualifiers == [evidence[1]]
+    assert [r["occurrence_id"] for r in projected["evidence_manifest"]["references"]] == [core["occurrence_id"]]
+
+
+@pytest.mark.parametrize("range_wording", ["German B2 or C1", "German B2-C1", "German B2 to C1"])
+def test_attested_range_connectors_are_not_independent_or_alternatives(range_wording):
+    source = f"Required: {range_wording}."
+    job = _job()
+    job.update(description_cleaned=source, language_requirements=[_language("German", "b2", range_wording)],
+               mandatory_clauses=[_clause(range_wording, source, qualifiers={"language": "German", "expected_level": "b2"})])
+    _attach_factor(job)
+    assert _coverage(job)["required"]["total"] == 1
+
+
+def test_coordinated_language_only_context_keeps_distinct_levels():
+    source = "German B2 and English C1."
+    job = _job()
+    job.update(description_cleaned=source, language_requirements=[_language("German", "b2", "German B2"), _language("English", "c1", "English C1")],
+               mandatory_clauses=[_clause("German B2", source)])
+    _attach_factor(job)
+    cov = _coverage(job)
+    assert len(cov["ranking_only_language"]) == 2
+    assert cov["required"]["total"] == 1
+
+
+def test_clipped_qualifier_level_different_range_or_optional_heading_remain_unresolved():
+    for source in ("German B2/C1 required.", "German B2 plus a certificate.", "Preferred:\n- English\n- German B2."):
+        job = _job()
+        job.update(description_cleaned=source, mandatory_clauses=[_clause("German B2", source)])
+        _attach_factor(job)
+        assert "ranking_only_language" not in _coverage(job)
+
+
+def test_production_shortlist_and_handoff_filter_legacy_language_proof(monkeypatch):
+    from fitcv.contracts import build_stage_6_to_7_handoff
+    from fitcv import pipeline_stage_runner as runner
+    job = _job()
+    core = next(row for row in _coverage(job)["states"] if row["category"] == "required")
+    lang_ref = {"occurrence_id": "lang-1", "requirement_id": "lang-1", "evidence_id": "shared", "content_hash": "hash", "support_status": "supported", "qualifier_status": "supported"}
+    core_ref = {**lang_ref, "occurrence_id": core["occurrence_id"], "requirement_id": core["occurrence_id"]}
+    job["requirement_coverage"] = [lang_ref, core_ref]
+    job["evidence"] = [lang_ref, core_ref]
+    job["requirement_qualifiers"] = [lang_ref, core_ref]
+    monkeypatch.setattr(runner, "build_evidence_projection", lambda profile: {"items": [], "fingerprint": "projection"})
+    monkeypatch.setattr(runner, "retrieve_evidence_bundle", lambda *a, **k: {"assessment_candidates": [
+        {"evidence_id": "shared", "content_hash": "hash", "requirement_assessments": {
+            oid: {"qualified_support": True, "canonical_match": True, "qualifier_status": "supported"}
+            for oid in ("lang-1", core["occurrence_id"])}}]})
+    admitted, *_ = runner._execute_requirement_aware_shortlist_stage(run_id="scope-review", state={}, profile={"revision": "profile"},
+        passed_jobs=[job], config={"pipeline": {"shortlist_strategy": "core_pareto_evidence_v1"}}, reporter=None, pipeline_store=object(), persist=False)
+    row = admitted[0]
+    for key in ("stage5_evidence", "requirement_coverage", "evidence", "requirement_qualifiers", "qualifiers"):
+        if key in {"stage5_evidence", "qualifiers"}:
+            assert row[key]
+        assert all(item["occurrence_id"] == core["occurrence_id"] for item in row.get(key, [])), (key, row.get(key))
+    handoff = build_stage_6_to_7_handoff(row)
+    assert all(item["occurrence_id"] == core["occurrence_id"] for item in handoff["stage5_evidence"])
+    assert all(ref["occurrence_id"] == core["occurrence_id"] for ref in handoff["clause_coverage"]["evidence_manifest"]["references"])
+    # Explicit filtered empties must not fall through to legacy source proof.
+    empty = build_stage_6_to_7_handoff({**row, "stage5_evidence": [], "qualifiers": [], "gaps": [],
+                                      "evidence": [lang_ref], "requirement_qualifiers": [lang_ref], "requirement_gaps": [lang_ref]})
+    assert empty["stage5_evidence"] == empty["qualifiers"] == empty["gaps"] == []
+
+
+def test_positive_and_enumeration_is_independent_but_not_negated_or_wrapped():
+    good = "Python and German B2."
+    job = _job()
+    job.update(description_cleaned=good, mandatory_clauses=[_clause("German B2", good)])
+    _attach_factor(job)
+    assert _coverage(job)["required"]["total"] == 1
+    for source in ("No Python and German B2 required.", "German B2\ncertificate and Python required.", "German B2\nor Python required."):
+        job.update(description_cleaned=source, mandatory_clauses=[_clause("German B2", source)])
+        _attach_factor(job)
+        assert "ranking_only_language" not in _coverage(job)

@@ -176,6 +176,38 @@ def prepare_ranking_job_input(
     )
 
 
+def _filter_ranking_language_evidence(coverage: Mapping[str, Any], items: Iterable[Mapping[str, Any]]) -> list[dict[str, Any]]:
+    """Keep proof linked to core occurrences; a shared evidence ID is not a scope."""
+    states = coverage.get("states") or []
+    all_states = [state for state in [*states, *(coverage.get("compound_diagnostics") or [])] if isinstance(state, Mapping)]
+    language_ids = {str(state.get("occurrence_id")) for state in all_states
+                    if state.get("category") == "ranking_only_language" and state.get("occurrence_id")}
+    core_ids = {str(state.get("occurrence_id")) for state in all_states
+                if state.get("category") != "ranking_only_language" and state.get("occurrence_id")}
+    # A generic source ID is safe to remove only if every matching occurrence
+    # belongs to the delegated ranking scope. Never filter by evidence_id: the
+    # same candidate evidence can be attached to a genuine core occurrence.
+    language_sources = {str(state.get("source_requirement_id")) for state in all_states
+                        if state.get("category") == "ranking_only_language" and state.get("source_requirement_id")}
+    core_sources = {str(state.get("source_requirement_id")) for state in all_states
+                    if state.get("category") != "ranking_only_language" and state.get("source_requirement_id")}
+    language_refs = language_ids | (language_sources - core_sources - core_ids)
+    def linked_to_language_only(item):
+        explicit = {str(item[key]).strip() for key in ("occurrence_id", "requirement_instance_id") if item.get(key)}
+        if explicit:
+            return bool(explicit & language_refs) and not bool(explicit & core_ids)
+        requirement_id = str(item.get("requirement_id") or "").strip()
+        if requirement_id in language_ids or requirement_id in core_ids:
+            return requirement_id in language_ids
+        references = {str(item[key]).strip() for key in ("requirement_id", "source_requirement_id") if item.get(key)}
+        if references:
+            return bool(references & language_refs) and not bool(references & (core_ids | core_sources))
+        related = {str(value).strip() for key in ("requirement_ids", "canonical_requirement_ids", "supported_requirement_ids")
+                   for value in (item[key] if isinstance(item.get(key), (list, tuple, set)) else [item.get(key)]) if value}
+        return bool(related) and related <= language_refs
+    return [dict(item) for item in items if isinstance(item, Mapping) and not linked_to_language_only(item)]
+
+
 def _stage5_evidence_payload(
     row: Mapping[str, Any], evidence_items: list[dict[str, Any]]
 ) -> tuple[
@@ -188,12 +220,12 @@ def _stage5_evidence_payload(
     """Carry admission evidence and final clause outcomes into Stage 6."""
     coverage = row.get("coverage") or row.get("coverage_summary") or {}
     source_items = evidence_items or [dict(item) for item in row.get("requirement_coverage") or [] if isinstance(item, Mapping)]
-    evidence = [dict(item) for item in source_items if isinstance(item, Mapping)]
+    states = coverage.get("states") or []
+    evidence = _filter_ranking_language_evidence(coverage, source_items)
     qualifiers = [
         item for item in evidence
         if str(item.get("qualifier_status") or "").strip()
     ]
-    states = coverage.get("states") or []
     gaps = [
         dict(state)
         for state in states
@@ -221,7 +253,7 @@ def _shortlist_assessment_policy(config: Mapping[str, Any]) -> tuple[dict[str, A
     else:
         policy_fingerprint = compile_semantic_policy(settings)["policy_fingerprint"]
     return {
-        "assessment_version": "per_evidence_v15",
+        "assessment_version": "per_evidence_v16",
         "strategy": resolve_retrieval_strategy(settings),
         "top_k": 3,
         "experience_evidence_mode": resolve_experience_evidence_mode(settings),
@@ -1089,6 +1121,13 @@ def _execute_requirement_aware_shortlist_stage(
         admitted.append(
             {
                 **row,
+                # Legacy consumers still inspect these collections. Do not
+                # let an explicitly filtered empty Stage 5 list resurrect
+                # delegated proof when the job moves into Stage 6/7.
+                **{key: _filter_ranking_language_evidence(clause_coverage, row[key])
+                   for key in ("requirement_coverage", "evidence", "requirement_qualifiers", "requirement_gaps")
+                   if isinstance(row.get(key), list)},
+                "coverage": clause_coverage,
                 "shortlist_origin": "requirement_aware",
                 "shortlist_status": "shortlist_admitted",
                 "admission_capacity": decision["admission_capacity"],
