@@ -204,3 +204,11 @@ def test_german_soft_wrap_continuation_does_not_clear_enrollment(suffix):
     job = {"description_cleaned": source, "mandatory_clauses": [root(source, quote, "education")]}
     note = "Current enrollment is unverified. Source requirement: " + quote
     assert assess(job, [note])["application_requirements"] == [note]
+
+def test_language_proof_does_not_borrow_cefr_from_other_occurrence():
+    quote = "Good English"
+    note = "English is recorded as C1. Source requirement: " + quote
+    row = lang("English", quote, "b2")
+    row["evidence"].append({"source_field": "description", "text": "English at least B2"})
+    job = {"description_cleaned": "Requirements:\n" + quote + "\nEnglish at least B2", "language_requirements": [row]}
+    assert assess(job, [note])["application_requirements"] == [note]

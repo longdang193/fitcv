@@ -276,7 +276,7 @@ class CandidateApplicationProof:
                 member = _text(span.get("text"))
                 if (span.get("source_field") == "description" and parts.count(member) == 1
                         and language_only_requirement_wording(member, language)):
-                    expected = _verified_expected_language_level(dict(row), language)
+                    expected = _verified_expected_language_level({**row, "evidence": [member]}, language)
                     if expected not in {"unspecified", "native"} and row.get("expected_level") in (None, "", "unspecified", expected):
                         matches.append((row, language, member, expected))
         if len(matches) != 1:
