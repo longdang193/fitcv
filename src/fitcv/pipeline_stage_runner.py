@@ -219,7 +219,7 @@ def _shortlist_assessment_policy(config: Mapping[str, Any]) -> tuple[dict[str, A
     else:
         policy_fingerprint = compile_semantic_policy(settings)["policy_fingerprint"]
     return {
-        "assessment_version": "per_evidence_v13",
+        "assessment_version": "per_evidence_v14",
         "strategy": resolve_retrieval_strategy(settings),
         "top_k": 3,
         "experience_evidence_mode": resolve_experience_evidence_mode(settings),
@@ -597,21 +597,79 @@ def _execute_requirement_aware_shortlist_stage(
 
     # Match only complete, unqualified enrollment statements on verified
     # education leaves. The source span must independently say the same thing.
+    student_label = r"student(?:in|:in|/in|\*in)?"
+    enrolled_label = r"(?:eingeschriebene|immatrikulierte)(?:r|:r|/r|\*r)?"
+    university = r"(?:hochschule|universit\u00e4t|uni)"
     enrollment_pattern = re.compile(
-        r"(?:currently enrolled (?:university student|at a university)|"
+        r"(?:currently enrolled (?:university student|student|as a student|in a degree program(?:me)?|"
+        r"at a (?:university|college)(?: or (?:university|college))?)|"
         r"(?:currently )?enrolled university student|"
-        r"(?:eingeschriebene:r|eingeschriebener|eingeschriebene|immatrikulierter|immatrikulierte:r|immatrikulierte) "
-        r"(?:student:in|studentin|student)|"
-        r"(?:aktuell )?an einer (?:hochschule|universit\u00e4t) (?:immatrikuliert|eingeschrieben)(?: sein)?|"
-        r"(?:aktuelle )?immatrikulation an einer (?:hochschule|universit\u00e4t))",
+        r"currently enrolled at a university; any field of study (?:is eligible|can apply)|"
+        rf"{enrolled_label} {student_label}(?: an einer {university}(?: oder {university})?| \(universit\u00e4t oder hochschule\))?|"
+        r"eingeschriebene studentin oder eingeschriebener student|"
+        rf"als {student_label} eingeschrieben sein|"
+        r"als studentin oder student eingeschrieben sein|"
+        rf"immatrikulation als {student_label}|"
+        rf"(?:aktuell )?an einer {university}(?:(?: oder |/ ?){university})? "
+        r"(?:immatrikuliert|eingeschrieben)(?: sein)?|"
+        rf"(?:aktuelle )?immatrikulation an einer {university}(?: oder {university})?|"
+        rf"immatrikuliert an einer {university}|"
+        r"laufendes studium|"
+        r"(?:du befindest dich )?im studium, (?:egal welcher fachrichtung|fachrichtung beliebig)|"
+        r"sind sie im moment immatrikuliert\?)",
         re.IGNORECASE,
     )
 
     def simple_enrollment_statement(value: Any) -> bool:
         text = " ".join(str(value or "").split()).casefold().rstrip(".")
         text = re.sub(r"^(?:du bist|sie sind|you are) ", "", text)
-        text = re.sub(r" \(m/w/d\)$", "", text)
+        text = re.sub(r" \((?:m/w/d|w/m/d|d/m/w|alle geschlechter)\)$", "", text)
         return bool(enrollment_pattern.fullmatch(text))
+
+    def enrollment_span_is_unqualified(
+        span: Mapping[str, Any], source: str, independent_clauses: list[Mapping[str, Any]],
+    ) -> bool:
+        start, end = span.get("start"), span.get("end")
+        if (span.get("source_field") != "description"
+            or type(start) is not int or type(end) is not int
+            or not 0 <= start < end <= len(source)
+            or source[start:end] != span.get("text")
+            or not simple_enrollment_statement(span.get("text"))):
+            return False
+        # A verified literal fragment is not necessarily the complete clause.
+        # Reject immediate additional scope (discipline, minimum future study,
+        # full-time, location, etc.) unless explicitly preferred or illustrative.
+        prefix = source[max(0, start - 60):start].rsplit("\n", 1)[-1].casefold()
+        if re.search(r"\b(?:not required|not|no|nicht|kein\w*|optional|preferred|ideally|idealerweise|w\u00fcnschenswert)\s*[:\-]?\s*$", prefix):
+            return False
+        tail = source[end:end + 180].split("\n", 1)[0].strip().casefold()
+        tail = re.sub(r"^\((?:m/w/d|w/m/d|d/m/w|alle geschlechter)\)\s*", "", tail)
+        if not tail or tail.startswith((".", "!", "?")):
+            return not bool(re.match(r"^\.?\s*(?:is not required|not necessary|nicht erforderlich)\b", tail))
+        if re.search(r"\b(?:but must|aber muss|zwingend erforderlich)\b", tail):
+            return False
+        # A separate, source-backed conjunct remains a different requirement
+        # (e.g. active enrollment AND a university-mandated internship). Do
+        # not make proof of the first depend on satisfaction of the second.
+        # Enrollment-related continuation cannot use this exception.
+        conjunct = re.fullmatch(r"(?:und|and)\s+(.+)", tail.rstrip(".!?"))
+        if conjunct and not re.search(r"enrol|immatrikul|eingeschrie|semester|studier", conjunct[1]):
+            for other in independent_clauses:
+                for other_span in other.get("source_spans") or []:
+                    if not isinstance(other_span, Mapping) or other_span.get("source_field") != "description":
+                        continue
+                    a, b = other_span.get("start"), other_span.get("end")
+                    if (type(a) is int and type(b) is int and end <= a < b <= len(source)
+                        and source[a:b] == other_span.get("text")
+                        and source[a:b].strip().rstrip(".!?").casefold() == conjunct[1]
+                        and source[end:a].strip().casefold() in {"und", "and"}):
+                        return True
+        return bool(re.match(
+            r"^(?:,|[-\u2013\u2014])\s*(?:(?:ideally|idealerweise|vorzugsweise|gern|zum beispiel|for example)\b|z\.\s*b\.(?:\s|$))"
+            r"|^;\s*any field of study (?:is eligible|can apply)\b"
+            r"|^,\s*and [^.;]{1,80} is (?:an advantage|preferred|optional)\b",
+            tail,
+        ))
 
     def enrollment_assessment_rows(job: Mapping[str, Any], allowed_occurrence_ids: set[str] | None) -> list[dict[str, Any]]:
         active_evidence = [item for item in evidence_projection.get("items") or []
@@ -631,9 +689,19 @@ def _execute_requirement_aware_shortlist_stage(
                 or (allowed_occurrence_ids is not None and occurrence.occurrence_id not in allowed_occurrence_ids)):
                 continue
             spans = c.get("source_spans") or []
-            if not spans or not all(isinstance(s, Mapping) and s.get("source_field") == "description"
-                       and isinstance(s.get("start"), int) and isinstance(s.get("end"), int)
-                       and s["end"] > s["start"] and simple_enrollment_statement(s.get("text")) for s in spans):
+            source_text = job.get("description_cleaned") or job.get("description")
+            independent_clauses = [
+                other for other_id, other in clauses.items()
+                if other_id != occurrence.occurrence_id and other_id not in children
+                and other.get("source_grounding") == "verified"
+                and other.get("required") is True
+                and other.get("clause_type") in {"employment_constraint", "qualification", "required_skill", "certification"}
+                and not other.get("compound_child")
+            ]
+            if not isinstance(source_text, str) or not spans or not all(
+                isinstance(s, Mapping) and enrollment_span_is_unqualified(s, source_text, independent_clauses)
+                for s in spans
+            ):
                 continue
             for item in active_evidence:
                 rows.append({"occurrence_id": occurrence.occurrence_id, "requirement_id": occurrence.occurrence_id,

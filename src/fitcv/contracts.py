@@ -783,6 +783,35 @@ def build_requirement_occurrences(
         job.get("mandatory_clauses"), include_verified_skill_leaves=True,
     )
 
+    # An unlocated legacy structural string list is a projection, not a second
+    # requirement when the same independent typed leaf has a verified
+    # source anchor. Keep structured legacy records with independent scope,
+    # typed children/parents, qualifiers, and genuinely distinct occurrences.
+    raw_clauses = job.get("mandatory_clauses")
+    clauses = [row for row in raw_clauses if isinstance(row, Mapping)] if isinstance(raw_clauses, list) else []
+    linked_structural_ids = {
+        str(child) for row in clauses for child in row.get("child_occurrence_ids") or []
+    }
+    standalone_structural_wordings = {
+        (str(row.get("clause_type")), mandatory_clause_alias_key(row))
+        for row in clauses
+        if row.get("clause_type") in {"education", "qualification", "certification"}
+        and row.get("source_grounding") == "verified"
+        and row.get("required") is True
+        and bool(row.get("occurrence_id"))
+        and str(row.get("occurrence_id")) not in linked_structural_ids
+        and not row.get("compound_operator")
+        and not row.get("compound_child")
+        and not row.get("child_occurrence_ids")
+        and not row.get("qualifiers")
+        and any(
+            span.get("source_field") == "description"
+            and _span_offsets(span) is not None
+            and bool(mandatory_clause_alias_key(span.get("text")))
+            for span in _source_spans(row)
+        )
+    }
+
     def add_values(values: Any, category: str, default_source: str) -> None:
         if not isinstance(values, list):
             return
@@ -792,6 +821,10 @@ def build_requirement_occurrences(
                     value.get("source_grounding") == "unverified" or value.get("required") is False
                 ):
                     continue
+            elif (default_source in {"education", "qualification", "certification"}
+                  and isinstance(value, str) and mandatory_clause_alias_key(value)
+                  and (default_source, mandatory_clause_alias_key(value)) in standalone_structural_wordings):
+                continue
             elif default_source in {"required_skill", "education", "qualification", "certification", "technical",
                                     "other_requirement", "language"}:
                 if is_suppressed_mandatory_alias(
