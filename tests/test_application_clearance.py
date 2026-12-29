@@ -243,3 +243,83 @@ def test_required_document_request_survives_separate_optional_clause(source):
 ])
 def test_optional_modifier_in_document_clause_does_not_create_requirement(source):
     assert not _classify(source, [])["application_requirements"]
+
+
+@pytest.mark.parametrize("quote,note", [
+    ("Applicants must be legally entitled to work in Germany.", "Work authorization is not established by the supplied profile."),
+    ("The applicant must be able to commence work on 1 January.", "Availability is not established by the supplied profile."),
+    ("A copy of your university registration is compulsory.", "Enrollment documentation is not established by the supplied profile."),
+    ("Applicants must possess a qualification that allows professional activity.", "Work authorization is not established by the supplied profile."),
+    ("Work permit and immediate commitment to joining the team next Monday are compulsory.", "Availability is not established by the supplied profile."),
+])
+def test_generic_unconfirmed_prerequisite_cannot_clear_verified_or_unclassified_source(quote, note):
+    fields = _classify(quote, [note], clauses=[_requirement(quote, clause_type="employment_constraint")])
+    assert fields["application_requirements"] == [note]
+    assert not fields["application_informational_warnings"]
+    assert _cv_review_state(fit_classification="strong", generation_status="generated", has_content=True,
+                            has_application_requirements=bool(fields["application_requirements"])) == "manual_required"
+
+
+def test_unrelated_verified_skill_does_not_turn_routine_advisory_into_hold():
+    quote = "Python programming experience is required."
+    note = "Work authorization and availability are not established in the supplied profile."
+    fields = _classify(quote, [note], clauses=[_requirement(quote, clause_type="required_skill")])
+    assert fields["application_informational_warnings"] == [note]
+    assert not fields["application_requirements"]
+
+
+def test_raw_posting_view_can_preserve_prerequisite_missing_from_cleaned_view():
+    note = "Work authorization is not established by the supplied profile."
+    job = {"description_cleaned": "Support analytics.", "description": "Applicants must be legally entitled to work in Germany."}
+    fields = application_requirement_fields(assess_application_requirements(job, [note]))
+    assert fields["application_requirements"] == [note]
+
+
+@pytest.mark.parametrize("quote", [
+    "Please do not include a cover letter.",
+    "Never submit a current transcript.",
+    "Do not upload your degree certificates.",
+    "Please submit a cover letter only if shortlisted.",
+    "Prepare employer materials including cover letters.",
+])
+def test_negated_conditional_and_duty_text_does_not_invent_document_request(quote):
+    fields = _classify(quote, [])
+    assert fields["application_requirements"] == []
+    assert fields["application_requirement_assessments"] == []
+
+
+def test_negative_source_context_disqualifies_partial_positive_span():
+    quote = "include a cover letter"
+    note = "Confirm the application materials required. Source requirement: " + quote
+    fields = _classify("Please do not include a cover letter.", [note], clauses=[_requirement(quote)])
+    assert fields["application_requirement_assessments"][0]["classification"] == "review_required"
+    assert not fields["application_requirement_assessments"][0]["source_evidence"]
+
+
+@pytest.mark.parametrize("source,required,optional", [
+    ("Please submit relevant certificates, but a cover letter is optional.", "Please submit relevant certificates", "cover letter"),
+    ("A cover letter is optional, but please submit a current transcript.", "please submit a current transcript.", "cover letter"),
+    ("Please do not include a cover letter, but attach your current transcript.", "attach your current transcript.", "cover letter"),
+])
+def test_mixed_document_requirement_scope_retains_full_positive_clause(source, required, optional):
+    first = _classify(source, [])
+    assert len(first["application_requirements"]) == 1
+    assessment = first["application_requirement_assessments"][0]
+    assert assessment["source_evidence"] == [{"quote": required, "occurrence_id": ""}]
+    assert optional not in assessment["source_evidence"][0]["quote"]
+    assert _classify(source, first["application_requirements"] + first["application_informational_warnings"]) == first
+
+
+@pytest.mark.parametrize("source,required", [
+    ("Please submit relevant certificates and a cover letter is optional.", "Please submit relevant certificates"),
+    ("Please do not include a cover letter but submit a current transcript.", "submit a current transcript."),
+])
+def test_scope_without_comma_still_preserves_independent_document_instruction(source, required):
+    item = _classify(source, [])["application_requirement_assessments"][0]
+    assert item["source_evidence"] == [{"quote": required, "occurrence_id": ""}]
+
+
+def test_unverified_cited_requirement_is_not_a_generic_advisory():
+    note = "Work authorization is not established by the supplied profile. Source requirement: work authorization."
+    fields = _classify("Analyze data.", [note])
+    assert fields["application_requirements"] == [note]

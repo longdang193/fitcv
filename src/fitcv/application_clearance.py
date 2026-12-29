@@ -19,17 +19,17 @@ _TOPICS = {
     "grade": (r"\b(?:degree grade|grade is not|grades? (?:are|is) not|grade (?:not|unless)|gpa)\b",
               r"\b(?:grades?|gpa|degree mark|abschlussnote|noten(?:schnitt)?|durchschnittsnote)\b"),
     "enrollment_document": (r"\b(?:enrol[l]?ment (?:documentation|documentary|proof|certificate)|proof of enrol[l]?ment|enrol[l]?ment evidence)\b",
-              r"\b(?:certificate of enrol[l]?ment|enrol[l]?ment (?:certificate|proof|documentation)|proof of enrol[l]?ment|immatrikulationsbescheinigung|studienbescheinigung)\b"),
+              r"\b(?:certificate of enrol[l]?ment|enrol[l]?ment (?:certificate|proof|documentation)|proof of enrol[l]?ment|(?:university|student|academic) registration|proof of (?:study|registration|matriculation)|matriculation certificate|immatrikulationsbescheinigung|studienbescheinigung|studiennachweis)\b"),
     "work_authorization": (r"\b(?:work[- ]authorization|work permit|right to work)\b",
-              r"\b(?:work[- ]authori[sz]ation|work permit|right to work|visa sponsorship|arbeitserlaubnis|arbeitsgenehmigung|aufenthaltstitel)\b"),
+              r"\b(?:work[- ]authori[sz]ation|work permit|right to work|visa sponsorship|employment permit|legally (?:entitled|eligible|permitted|authori[sz]ed|allowed) to work|(?:entitled|eligible|permission|entitlement|authori[sz]ed|authori[sz]ation) to (?:work|be employed)|(?:residenc[ey]|immigration) status|arbeitserlaubnis|arbeitsgenehmigung|aufenthaltstitel|arbeitsberechtigung|arbeiten d[üu]rfen|zur arbeit berechtigt)\b"),
     "availability": (r"\b(?:availability|available|start date|start timing)\b",
-              r"\b(?:availability|available (?:from|for)|hours per week|hours/week|hours weekly|full[- ]time|part[- ]time|\d+\s*(?:months|hours|monate|stunden)|starting (?:in|on)|start date|start timing|besetzungstermin|eintrittstermin|verf[üu]gbar|wochenstunden|vollzeit|teilzeit|befristet|dated start|fixed[- ]term)\b"),
+              r"\b(?:availability|available (?:from|for)|hours per week|hours/week|hours weekly|full[- ]time|part[- ]time|\d+\s*(?:months|hours|monate|stunden)|(?:start(?:ing)?|commence(?:ment)?|begin(?:ning)?|join(?:ing)?) (?:work |employment |the role )?(?:in|on|from|by)|able to (?:commence|start|begin|join)|start date|start timing|joining date|commencement date|arbeitsbeginn|arbeitsantritt|besetzungstermin|eintrittstermin|verf[üu]gbar|wochenstunden|vollzeit|teilzeit|befristet|dated start|fixed[- ]term)\b"),
     "cover_letter": (r"\b(?:cover[- ]letters?|motivation[- ]letters?)\b",
               r"\b(?:cover[- ]letter|motivation[- ]letter|anschreiben|motivationsschreiben)\b"),
     "recording": (r"\b(?:external recording|recording|loom)\b",
               r"\b(?:loom|video application|video recording|record (?:a|your) video|bewerbungsvideo)\b"),
     "documents": (r"\b(?:supporting materials|supporting documents|external materials|external application|application materials|application.documents|documentation|certificates?|transcript)\b",
-              r"\b(?:certificates?|transcripts?|supporting documents|application documents|zeugnisse?|notenspiegel|bewerbungsunterlagen)\b"),
+              r"\b(?:certificates?|transcripts?|supporting documents|application documents|(?:university|student|academic) registration|proof of (?:study|registration|matriculation)|zeugnisse?|notenspiegel|bewerbungsunterlagen)\b"),
     "language": (r"\b(?:german|english|mandarin|language (?:level|label|proficiency|expectation)|fluency)\b",
               r"\b(?:german|deutsch|english|englisch|mandarin|chinese|chinesisch)"
               r"(?:kenntnisse|sprachkenntnisse|sprachig(?:e[rmns]?)?)?\b|"
@@ -60,13 +60,59 @@ _MATERIAL = re.compile(
 _DOCUMENT_REQUEST = re.compile(
     r"\b(?:submit|provide|attach|upload|send|include|including|"
     r"einreichen|beif[üu]gen|hochladen|sende[n]?|mit\s+)"
-    r".{0,180}?\b(?:relevant certificates|enrol[l]?ment certificate|certificate of enrol[l]?ment|"
-    r"proof of enrol[l]?ment|current transcript|cover letter|motivation letter|"
+    r".{0,180}?\b(?:(?:relevant |degree |academic )?certificates|enrol[l]?ment certificate|certificate of enrol[l]?ment|"
+    r"proof of enrol[l]?ment|(?:current |academic )?transcripts?|(?:university|student|academic) registration|proof of (?:study|registration|matriculation)|cover letter|motivation letter|"
     r"immatrikulationsbescheinigung|studienbescheinigung|notenspiegel|"
     r"anschreiben|motivationsschreiben|zeugnisse)\b", re.I
 )
-_OPTIONAL_SOURCE = re.compile(r"\b(?:optional|preferred|if requested|if applicable|nice to have|"
+_OPTIONAL_SOURCE = re.compile(r"\b(?:optional|preferred|if requested|if applicable|if needed|if shortlisted|only if|when requested|nice to have|"
                               r"ideally|w[üu]nschenswert|optional|falls erforderlich|bei bedarf|not required|not necessary|not a requirement|nicht erforderlich)\b", re.I)
+_NEGATED_INSTRUCTION = re.compile(
+    r"\b(?:do not|don['’]t|must not|should not|never|need not|no need to|not need to|"
+    r"not (?:required|necessary|needed) to|without (?:a|an|any)|"
+    r"no (?:cover letter|motivation letter|(?:current )?transcript|certificate) (?:is )?(?:required|needed|necessary)|"
+    r"bitte nicht|auf keinen fall|nicht (?:einreichen|beif[üu]gen|hochladen|senden)|"
+    r"kein(?:e|en)? (?:anschreiben|motivationsschreiben|zeugnis|notenspiegel))\b", re.I,
+)
+# Only split clearly contrasting independent source clauses. In particular,
+# an optionality marker attached to a document is not a global instruction.
+_SOURCE_SEGMENTS = re.compile(
+    r"\r?\n|;|(?<=[.!?])\s+|,\s*(?:but|however|whereas|while|aber|jedoch|während)\s+|"
+    r"\s+(?:but|aber)\s+(?=(?:please|kindly|bitte|submit|attach|provide|upload|send|include)\b)|"
+    r"\s+(?:and|und)\s+(?=(?:please|kindly|bitte)\b)|"
+    r"\s+(?:but|and)\s+(?=(?:a |an |the |your )?(?:cover letter|motivation letter|transcripts?|certificates?)\s+(?:is|are)\s+(?:optional|preferred|not required|not necessary)\b)", re.I,
+)
+_HARD_REQUIREMENT = re.compile(
+    r"\b(?:must|required|require[ds]?|mandatory|compulsory|prerequisite|essential|"
+    r"need to|have to|only applicants|eligible|eligibility|voraussetzung|muss|müssen|zwingend|"
+    r"erforderlich|notwendig|pflicht)\b", re.I,
+)
+
+
+def _source_segments(source: str) -> list[str]:
+    return [text for part in _SOURCE_SEGMENTS.split(source) if (text := _text(part))]
+
+
+def _nonmandatory_source(text: str) -> bool:
+    return bool(_OPTIONAL_SOURCE.search(text) or _NEGATED_INSTRUCTION.search(text))
+
+
+_DOCUMENT_REQUEST_CONTEXT = re.compile(
+    r"^(?:please |kindly |bitte )?(?:submit|provide|attach|upload|send|include|einreichen|beif[üu]gen|hochladen|sende[n]?)\b|"
+    r"\b(?:please|kindly|bitte|bewerbung|application)\b.{0,80}\b(?:submit|provide|attach|upload|send|include|including|einreichen|beif[üu]gen|hochladen|sende[n]?|mit)\b|"
+    r"\b(?:must|required to|are required to|need to|have to|muss|müssen)\b.{0,80}\b(?:submit|provide|attach|upload|send|include|einreichen|beif[üu]gen|hochladen|sende[n]?)\b", re.I,
+)
+
+
+def _document_source_quotes(raw_source: str) -> list[str]:
+    # Keep the whole attested instruction, including its scope, rather than a
+    # regex substring that could discard a preceding negation. A duty such as
+    # 'prepare employer materials including cover letters' is not a request.
+    return list(dict.fromkeys(
+        clause for clause in _source_segments(raw_source)
+        if _DOCUMENT_REQUEST.search(clause) and _DOCUMENT_REQUEST_CONTEXT.search(clause)
+        and not _nonmandatory_source(clause)
+    ))
 
 
 
@@ -148,16 +194,21 @@ def _rows(job: Mapping[str, Any]) -> list[Mapping[str, Any]]:
     return [row for row in raw if isinstance(row, Mapping)] if isinstance(raw, list) else []
 
 
-def _mandatory_source_quote(quote: str, source: str) -> bool:
-    if not quote or _OPTIONAL_SOURCE.search(quote):
+def _mandatory_source_quote(quote: str, raw_source: str) -> bool:
+    if not quote or _nonmandatory_source(quote):
         return False
-    source_key, quote_key = source.casefold(), quote.casefold()
+    source_key, quote_key = _text(raw_source).casefold(), quote.casefold()
     position = source_key.find(quote_key)
     if position < 0:
         return False
     # Without a unique literal anchor, do not claim that a source-specific
     # occurrence is mandatory. A note remains review-required either way.
     if source_key.find(quote_key, position + len(quote_key)) >= 0:
+        return False
+    # A span may quote only a noun phrase or verb phrase. Re-check the actual
+    # surrounding source clause for optionality or negation before typing it.
+    containing = [clause for clause in _source_segments(raw_source) if quote_key in clause.casefold()]
+    if any(_nonmandatory_source(clause) for clause in containing):
         return False
     preceding = source_key[max(0, position - 50):position]
     following = source_key[position + len(quote_key):position + len(quote_key) + 60]
@@ -197,6 +248,50 @@ def _source_anchors(job: Mapping[str, Any], source: str) -> list[tuple[str, str]
     return anchors
 
 
+def _unresolved_source_scope(job: Mapping[str, Any], raw_source: str) -> bool:
+    """Negative topic-keyword results alone cannot prove absence of prerequisites.
+
+    An unclassified required clause or an explicit source requirement not
+    accounted for by a known topic or a clearly unrelated typed condition is
+    unresolved. Do not downgrade free-text qualification/administrative notes
+    in that situation. A known unrelated skill or field-of-study clause need
+    not block an otherwise routine advisory.
+    """
+    unrelated = []
+    for row in _rows(job):
+        if row.get("required") is not True:
+            continue
+        spans = [
+            _text(span.get("text")) for span in row.get("source_spans") or []
+            if isinstance(span, Mapping) and span.get("source_field") == "description"
+        ]
+        spans = [quote for quote in spans if quote and quote.casefold() in _text(raw_source).casefold()]
+        if spans and all(_nonmandatory_source(quote) for quote in spans):
+            continue
+        kind = str(row.get("clause_type") or "").casefold()
+        if spans and all(any(pattern.search(quote) for _, pattern in _PATTERNS.values()) for quote in spans):
+            # A broad employment constraint may combine multiple obligations;
+            # a recognized topic in one half does not clear an unrecognized one.
+            if kind in {"", "mandatory", "qualification", "employment_constraint"} and any(
+                any(part.strip() and not any(pattern.search(part) for _, pattern in _PATTERNS.values())
+                    for part in re.split(r"\b(?:and|or|und|oder)\b", quote, flags=re.I))
+                for quote in spans
+            ):
+                return True
+            continue
+        if (row.get("source_grounding") == "verified" and spans
+                and kind in {"required_skill", "technical", "education", "experience", "responsibility"}):
+            unrelated.extend(spans)
+            continue
+        return True
+    for clause in _source_segments(raw_source):
+        if (_HARD_REQUIREMENT.search(clause) and not _nonmandatory_source(clause)
+                and not any(pattern.search(clause) for _, pattern in _PATTERNS.values())
+                and not any(quote.casefold() in clause.casefold() for quote in unrelated)):
+            return True
+    return False
+
+
 def assess_application_requirements(
     job: Mapping[str, Any], notes: Sequence[str], objective_notes: Sequence[str] = (),
 ) -> list[dict[str, Any]]:
@@ -206,9 +301,27 @@ def assess_application_requirements(
     material requirement remains a hold. Absence of a source is not proof of
     eligibility, and an unavailable description never permits downgrading.
     """
-    raw_source = str(job.get("description_cleaned") or job.get("description") or "")
-    source = _text(raw_source)
-    anchors = _source_anchors(job, source)
+    raw_sources = list(dict.fromkeys(
+        str(job[key]) for key in ("description_cleaned", "description", "job_description", "raw_description")
+        if job.get(key) and _text(job[key])
+    ))
+    source = " ".join(_text(raw) for raw in raw_sources)
+    # Check every supplied posting view before relying on absence of a topic;
+    # a cleaned view can omit an explicit prerequisite from the original.
+    # The same positive document anchors are available on first classification
+    # and on reuse; this avoids conflicting duplicate assessments.
+    document_quotes = list(dict.fromkeys(quote for raw in raw_sources for quote in _document_source_quotes(raw)))
+    document_notes = {
+        "Confirm the application materials requested in the posting. Source requirement: " + quote: quote
+        for quote in document_quotes
+    }
+    anchors = list(dict.fromkeys([
+        *(anchor for raw in raw_sources for anchor in _source_anchors(job, raw)),
+        *((quote, "") for quote in document_quotes),
+    ]))
+    # Prefer the source-backed anchors from any complete view. If a distinct
+    # view has unexplained explicit requirements, keep the advisory unresolved.
+    unresolved_scope = any(_unresolved_source_scope(job, raw) for raw in raw_sources)
     language_requirement_present = any(
         isinstance(requirement, Mapping) and requirement.get("requirement_type") == "required"
         for requirement in job.get("language_requirements") or []
@@ -238,10 +351,15 @@ def assess_application_requirements(
         reason = "material_or_unresolved_application_note"
         if note in objectives:
             reason = "objective_prerequisite_confirmation"
+        elif note in document_notes:
+            classification = "source_required_review"
+            reason = "explicit_application_document_instruction"
+            topics = ["documents"]
+            matches = [{"quote": document_notes[note], "occurrence_id": ""}]
         elif matches:
             classification = "source_required_review"
             reason = "verified_requirement_topic_matches_note"
-        elif (source and topics and _GENERIC.search(message) and not _MATERIAL.search(message)
+        elif (source and not unresolved_scope and not cited_quote and topics and _GENERIC.search(message) and not _MATERIAL.search(message)
                 and _routine_vocabulary(message)):
             # Only known routine topics with no corresponding posting evidence.
             # Unknown or mixed ungrounded claims remain reviewable. Grade-only
@@ -253,7 +371,7 @@ def assess_application_requirements(
         # A note about absence of a language threshold is routine only when
         # the posting contains no language mention and all other words describe
         # an honest display/confirmation, not another qualification.
-        if (note not in objectives and source and topics == ["language"]
+        if (note not in objectives and source and not unresolved_scope and not cited_quote and topics == ["language"]
                 and not matches and not language_requirement_present
                 and not _PATTERNS["language"][1].search(source)
                 and re.search(r"\b(?:does not specify|no (?:stated|specified))\b.{0,50}\b(?:threshold|level)\b", message, re.I)
@@ -267,7 +385,7 @@ def assess_application_requirements(
         # Conditional documentary proof is not the same as the qualification
         # itself. A bare warning explaining that the CV does not establish
         # documentary proof is informational if the posting asks for none.
-        if (note not in objectives and source and set(topics) <= {"enrollment_document", "documents"}
+        if (note not in objectives and source and not unresolved_scope and not cited_quote and set(topics) <= {"enrollment_document", "documents"}
                 and "enrollment_document" in topics and not matches
                 and not _PATTERNS["enrollment_document"][1].search(source)
                 and not _PATTERNS["documents"][1].search(source)
@@ -282,23 +400,14 @@ def assess_application_requirements(
             "source_evidence": matches,
         })
 
-    # The source itself can name requested documents overlooked by the model.
-    # This is not a new screening gate. Require a literal instruction, avoid
-    # inferring that the person has or has not already submitted the item.
-    # Optional wording in a separate sentence or semicolon-delimited clause
-    # cannot suppress a document request. Keep closely connected clauses intact
-    # so a condition on the request itself still applies.
-    for clause in re.split(r"\r?\n|;|(?<=[.!?])\s+", raw_source):
-        clause_text = _text(clause)
-        match = _DOCUMENT_REQUEST.search(clause_text)
-        if not match or _OPTIONAL_SOURCE.search(clause_text):
-            continue
-        quote = match.group()
-        if any(quote.casefold() in entry["quote"].casefold()
-               for item in assessments for entry in item["source_evidence"]):
+    # Surface request clauses omitted by the validator, without duplicating
+    # assessments already grounded in that exact source clause.
+    for note, quote in document_notes.items():
+        if any(note == item["message"] or any(quote.casefold() in entry["quote"].casefold()
+               for entry in item["source_evidence"]) for item in assessments):
             continue
         assessments.append({
-            "message": "Confirm the application materials requested in the posting. Source requirement: " + quote,
+            "message": note,
             "classification": "source_required_review",
             "reason": "explicit_application_document_instruction",
             "topics": ["documents"],

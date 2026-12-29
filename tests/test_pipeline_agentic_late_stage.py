@@ -2564,12 +2564,13 @@ def test_run_pipeline_routes_through_agentic_late_stage_when_enabled(
     job = _minimal_job()
     job["description_cleaned"] = "Analyze data and develop analytics products."
     routine_note = "No degree grade is recorded. Do not invent one."
-    material_note = "Confirm whether the candidate can satisfy the work authorization requirement."
+    material_note = "Work authorization is not established by the supplied profile."
     if required_note:
-        job["description_cleaned"] += "\nA work permit for Germany."
+        quote = "Applicants must be legally entitled to work in Germany."
+        job["description_cleaned"] += "\n" + quote
         job["mandatory_clauses"] = [{
-            "required": True, "source_grounding": "verified",
-            "source_spans": [{"source_field": "description", "text": "A work permit for Germany."}],
+            "required": True, "source_grounding": "verified", "clause_type": "employment_constraint",
+            "source_spans": [{"source_field": "description", "text": quote}],
         }]
     profile = _minimal_profile()
     config = _minimal_config()
