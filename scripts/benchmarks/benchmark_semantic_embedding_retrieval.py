@@ -17,7 +17,7 @@ import time
 from datetime import datetime, timezone
 from pathlib import Path
 from types import SimpleNamespace
-from typing import Any, Callable, Iterator, TextIO
+from typing import Any, Callable, Iterator, Mapping, TextIO
 
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
@@ -149,7 +149,7 @@ class _StageProgressAdapter:
         self._progress = progress
         self._phase = phase
 
-    def emit(self, stage: str, level: str, message: str) -> None:
+    def emit(self, stage: str, level: str, message: str, payload: Mapping[str, Any] | None = None) -> None:
         if self._progress is not None:
             self._progress.emit(self._phase, message, stage=stage, level=level)
 
