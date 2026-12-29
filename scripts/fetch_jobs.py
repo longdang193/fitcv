@@ -12,9 +12,8 @@ import re
 import sys
 import tempfile
 import time
-import unicodedata
 import uuid
-from datetime import datetime, timezone
+from datetime import datetime
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any, Callable
@@ -23,6 +22,8 @@ from urllib.parse import quote, urlencode, urlsplit, urlunsplit
 from urllib.request import Request, urlopen
 
 from fitcv.ingest import validate_job_schema
+from fitcv.normalize import normalize_job
+from fitcv.verified_posting_identity import consolidate_verified_postings
 
 try:
     import scripts.fetch_workingstudentjobs as workingstudentjobs
@@ -382,7 +383,7 @@ def fetch_workingstudentjobs_source(config: dict[str, Any], max_records: int = 0
                 page_record = workingstudentjobs.extract_job_posting_json_ld(page_html)
             if not page_record or not _text(page_record.get("description")):
                 raise FetchError("missing full description")
-        except (FetchError, RuntimeError) as error:
+        except (FetchError, RuntimeError):
             failures.append({"sourceJobId": _text(job.get("id") or job.get("url")), "reason": "missing_full_description"})
             if index < len(jobs) - 1 and delay:
                 time.sleep(delay)
@@ -566,84 +567,91 @@ def _record_sort_key(record: dict[str, Any]) -> tuple[Any, ...]:
     )
 
 
-def _bucket_text(value: Any) -> str:
-    folded = unicodedata.normalize("NFKD", _text(value).casefold())
-    folded = "".join(character for character in folded if not unicodedata.combining(character))
-    return re.sub(r"\W+", " ", folded).strip()
-
-
-def _company_bucket_text(value: Any) -> str:
-    normalized = _bucket_text(value)
-    return re.sub(r"\b(?:ag|gmbh|inc|llc|ltd|limited|se|kg|e v)\b$", "", normalized).strip()
-
-
-def _location_bucket_text(value: Any) -> str:
-    city = _text(value).split(",", 1)[0]
-    normalized = _bucket_text(city)
-    return re.sub(r"\s+am\s+main$", "", normalized).strip()
-
-
-def _bucket_key(record: dict[str, Any]) -> tuple[str, str, str] | None:
-    values = (_company_bucket_text(record.get("companyName")), _bucket_text(record.get("title")), _location_bucket_text(record.get("location")))
-    return values if all(values) else None
-
-
-def _title_location_bucket_key(record: dict[str, Any]) -> tuple[str, str] | None:
-    values = (_bucket_text(record.get("title")), _location_bucket_text(record.get("location")))
-    return values if all(values) else None
-
-
 def deduplicate_records(records: list[dict[str, Any]]) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+    """Use the same conservative posting proof as pipeline normalization.
+
+    An unordered token-overlap percentage is useful for diagnostics, not for
+    dropping a vacancy: it can hide changed requirements, employer or location,
+    or distinct requisition IDs. Keep uncertain candidates as separate records.
+    """
     ordered = sorted(records, key=_record_sort_key)
-    kept: list[dict[str, Any]] = []
+    kept_indices: list[int] = []
     excluded: list[dict[str, Any]] = []
-    exact_seen: dict[str, dict[str, Any]] = {}
-    bucket_kept: dict[tuple[str, str, str], list[dict[str, Any]]] = {}
-    title_location_kept: dict[tuple[str, str], list[dict[str, Any]]] = {}
-    for record in ordered:
+    exact_seen: dict[str, int] = {}
+    normalized = [normalize_job(record) for record in ordered]
+    for index, record in enumerate(ordered):
         exact_keys = [record_identity(record)]
         url = _normalized_url(record.get("jobUrl"))
         if url:
             exact_keys.append(f"url:{url}")
         duplicate = next((exact_seen[key] for key in exact_keys if key in exact_seen), None)
         if duplicate is not None:
-            excluded.append({"duplicateOf": record_identity(duplicate), "similarity": 1.0, "source": record.get("source"), "sourceJobId": record.get("sourceJobId"), "jobUrl": record.get("jobUrl"), "reason": "exact_identity"})
+            excluded.append({
+                "duplicateOf": record_identity(ordered[duplicate]), "similarity": 1.0,
+                "source": record.get("source"), "sourceJobId": record.get("sourceJobId"),
+                "jobUrl": record.get("jobUrl"), "reason": "exact_identity",
+            })
+            donor_count = normalized[index].get("applications_count_lower_bound")
+            survivor_count = normalized[duplicate].get("applications_count_lower_bound")
+            if isinstance(donor_count, int) and (survivor_count is None or donor_count > survivor_count):
+                normalized[duplicate]["applications_count_lower_bound"] = donor_count
+                normalized[duplicate]["applications_count_bound_source_url"] = normalized[index].get("job_url")
+                normalized[duplicate]["applications_count"] = normalized[index].get("applications_count")
             continue
-        bucket = _bucket_key(record)
-        duplicate = None
-        similarity = 0.0
-        tokens = description_tokens(_text(record.get("description")))
-        if bucket and len(tokens) >= 40:
-            for candidate in bucket_kept.get(bucket, []):
-                candidate_tokens = description_tokens(_text(candidate.get("description")))
-                if len(candidate_tokens) < 40:
-                    continue
-                candidate_similarity = description_intersection_rate(_text(record.get("description")), _text(candidate.get("description")))
-                if candidate_similarity > 0.90:
-                    duplicate = candidate
-                    similarity = candidate_similarity
-                    break
-        title_location_bucket = _title_location_bucket_key(record)
-        if duplicate is None and title_location_bucket and len(tokens) >= 40:
-            for candidate in title_location_kept.get(title_location_bucket, []):
-                candidate_tokens = description_tokens(_text(candidate.get("description")))
-                if len(candidate_tokens) < 40:
-                    continue
-                candidate_similarity = description_intersection_rate(_text(record.get("description")), _text(candidate.get("description")))
-                if candidate_similarity > 0.98:
-                    duplicate = candidate
-                    similarity = candidate_similarity
-                    break
-        if duplicate is not None:
-            excluded.append({"duplicateOf": record_identity(duplicate), "similarity": similarity, "source": record.get("source"), "sourceJobId": record.get("sourceJobId"), "jobUrl": record.get("jobUrl"), "reason": "description_intersection_gt_0.90"})
-            continue
-        kept.append(record)
+        kept_indices.append(index)
         for key in exact_keys:
-            exact_seen[key] = record
-        if bucket:
-            bucket_kept.setdefault(bucket, []).append(record)
-        if title_location_bucket:
-            title_location_kept.setdefault(title_location_bucket, []).append(record)
+            exact_seen[key] = index
+
+    # Synthetic index stays local to the normalized copy and never enters
+    # published job records. Exact and near-copy lineage is retained in report.
+    indexed_jobs = [(i, {**normalized[i], "_fetch_index": i}) for i in kept_indices]
+    survivors, duplicate_rows = consolidate_verified_postings(indexed_jobs)
+    by_url = {job.get("job_url"): job for job in survivors}
+    normalized_by_url: dict[str, dict[str, Any]] = {}
+    for job in normalized:
+        url = _text(job.get("job_url"))
+        bound = job.get("applications_count_lower_bound")
+        current = normalized_by_url.get(url)
+        current_bound = current.get("applications_count_lower_bound") if current else None
+        if current is None or (isinstance(bound, int) and (current_bound is None or bound > current_bound)):
+            normalized_by_url[url] = job
+    replacements = {
+        record_identity(ordered[d["input_index"]]): record_identity(ordered[by_url[d["duplicate_of_job_url"]]["_fetch_index"]])
+        for d in duplicate_rows
+    }
+    for entry in excluded:
+        entry["duplicateOf"] = replacements.get(entry["duplicateOf"], entry["duplicateOf"])
+    for duplicate in duplicate_rows:
+        index = duplicate["input_index"]
+        record = ordered[index]
+        retained = by_url[duplicate["duplicate_of_job_url"]]
+        winner = ordered[retained["_fetch_index"]]
+        excluded.append({
+            "duplicateOf": record_identity(winner),
+            "similarity": description_intersection_rate(_text(record.get("description")), _text(winner.get("description"))),
+            "source": record.get("source"), "sourceJobId": record.get("sourceJobId"),
+            "jobUrl": record.get("jobUrl"), "reason": duplicate["dedupe_match_kind"],
+            "matchingTarget": duplicate.get("dedupe_matching_target"),
+            **({"workplaceSourceQuote": duplicate["dedupe_workplace_source_quote"]}
+               if duplicate.get("dedupe_workplace_source_quote") else {}),
+        })
+
+    kept: list[dict[str, Any]] = []
+    for job in survivors:
+        record = dict(ordered[job["_fetch_index"]])
+        donor_url = job.get("applications_count_bound_source_url")
+        donor = normalized_by_url.get(donor_url)
+        if donor is not None and donor.get("applications_count") is not None:
+            # Preserve the source's observed count instead of losing it when
+            # publishing only one representative for downstream filtering.
+            record["applicationsCount"] = donor["applications_count"]
+            record["applications_count_bound_source_url"] = donor_url
+        if not record.get("companyName") and job.get("company_name_attribution"):
+            record["companyName"] = job["company_name"]
+            record["company_name_attribution"] = job["company_name_attribution"]
+        if job.get("dedupe_workplace_source_quote"):
+            record["dedupe_workplace_source_quote"] = job["dedupe_workplace_source_quote"]
+        kept.append(record)
     return kept, excluded
 
 

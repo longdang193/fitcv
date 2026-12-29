@@ -22,7 +22,7 @@ from html.parser import HTMLParser
 from typing import Any, Mapping
 
 from fitcv.ingest import build_source_location, snake_case_keys
-from fitcv.verified_posting_identity import consolidate_verified_postings
+from fitcv.verified_posting_identity import consolidate_verified_postings, posting_target
 
 # ── whitespace ────────────────────────────────────────────────────────────────
 
@@ -166,7 +166,7 @@ def deduplicate_near_duplicates(jobs: list[dict[str, Any]]) -> list[dict[str, An
 def _near_duplicate_key(job: dict[str, Any]) -> tuple[str, str, str]:
     """Canonical near-dedupe key used across dedupe flows."""
     return (
-        normalize_whitespace(str(job.get("company_id") or "")).casefold(),
+        normalize_whitespace(str(job.get("company_id") or job.get("company_name") or "")).casefold(),
         normalize_whitespace(str(job.get("title") or job.get("job_title") or "")).casefold(),
         _description_hash(
             "\0".join(
@@ -204,10 +204,14 @@ def _employment_variant_fields(job: dict[str, Any]) -> tuple[str, ...]:
 
 
 def _application_variant_fields(job: dict[str, Any]) -> tuple[str, ...]:
-    return tuple(
+    fields = tuple(
         normalize_whitespace(str(job.get(key) or ""))
         for key in ("apply_url", "apply_type")
     )
+    # Without a posting-specific application target, distinct known job URLs
+    # can be different requisitions even if their templated descriptions match.
+    # Shared-target/mirror consolidation later decides whether they are copies.
+    return (*fields, posting_target(job.get("job_url")) or "") if posting_target(job.get("apply_url")) is None else fields
 
 
 def normalize_batch_with_exclusions(
