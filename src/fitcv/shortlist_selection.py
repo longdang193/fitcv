@@ -16,6 +16,7 @@ from fitcv.contracts import (
     validate_coverage_fingerprints,
 )
 
+from fitcv.shortlist_structural_proof import project_job_conditions
 from fitcv.shortlist_non_core import (
     project_ranking_language_scope,
     ranking_language_scope_summary,
@@ -1388,6 +1389,8 @@ def build_coverage_summary(results: Iterable[Mapping[str, Any]]) -> dict[str, An
         "states": top_level_rows,
         "compound_diagnostics": compound_diagnostics,
         **({"ranking_only_language": ranking_language} if ranking_language else {}),
+        **({"job_conditions": [row for row in top_level_rows if row.get("category") == "job_condition"]}
+           if any(row.get("category") == "job_condition" for row in top_level_rows) else {}),
     }
 
 
@@ -2108,7 +2111,7 @@ def _apply_bounded_reassessment_to_row(
                 structural_failure=is_structural,
                 unsupported_assessor=is_unsupported,
             )
-            current["coverage"] = build_coverage_summary(project_ranking_language_scope(current, assessments))
+            current["coverage"] = build_coverage_summary(project_job_conditions(current, project_ranking_language_scope(current, assessments)))
             current["reassessment_attempts"] = attempts
             if is_structural or is_unsupported:
                 break
@@ -2135,7 +2138,7 @@ def _apply_bounded_reassessment_to_row(
                 max_attempts=bounded_max,
                 attempts_used=attempts,
             )
-            current["coverage"] = build_coverage_summary(project_ranking_language_scope(current, assessments))
+            current["coverage"] = build_coverage_summary(project_job_conditions(current, project_ranking_language_scope(current, assessments)))
             current["_reassessed_evidence"] = merged_evidence
         current["reassessment_attempts"] = attempts
         new_cov = current.get("coverage") or {}
@@ -2669,7 +2672,7 @@ def build_requirement_aware_rows(
                     attempts_used=attempts,
                     unsupported_occurrence_ids=unsupported_ids,
                 )
-        coverage = build_coverage_summary(project_ranking_language_scope(working_job, assessments))
+        coverage = build_coverage_summary(project_job_conditions(working_job, project_ranking_language_scope(working_job, assessments)))
         if attempts >= bounded_max and coverage.get("retry_eligible"):
             coverage = _exhaust_retry_budget(coverage)
         coverage_fingerprints = working_job.get("coverage_fingerprints")
