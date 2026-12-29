@@ -921,14 +921,35 @@ def run_cv_workflow(
             and (not use_template or previous_manifest.get("outcome") != "accepted"
                  or previous_manifest.get("validated_cv_sha256") == checksum)
         ):
-            manifest = {**previous_manifest, "last_attempt_error": str(exc), "reused": False}
+            # Keep the retained artifact's identity and original telemetry intact.
+            # The current invocation still consumed provider resources before
+            # failing; preserve and return those observations separately.
+            manifest = {
+                **previous_manifest,
+                "last_attempt_id": attempt_id,
+                "last_attempt_error": str(exc),
+                "last_attempt_llm_runtime_observations": runtime_observations,
+                "reused": False,
+            }
+            manifest.pop("last_attempt_error_code", None)
+            manifest.pop("last_attempt_error_facts", None)
+            if isinstance(exc, CvProofPacketTooLarge):
+                manifest.update({
+                    "last_attempt_error_code": "proof_packet_too_large",
+                    "last_attempt_error_facts": exc.facts,
+                })
             if manifest.get("pdf_status") not in {"accepted", "generated"}:
                 manifest.update({"pdf_status": "pending", "pdf_sha256": "", "render_acceptance": {}})
                 manifest_path.write_text(json.dumps(manifest, ensure_ascii=False, indent=2), encoding="utf-8")
                 pdf_status, render_acceptance, pdf_sha256 = render_markdown(markdown)
                 manifest.update({"pdf_status": pdf_status, "pdf_sha256": pdf_sha256, "render_acceptance": render_acceptance})
             manifest_path.write_text(json.dumps(manifest, ensure_ascii=False, indent=2), encoding="utf-8")
-            return {**manifest, "cv_markdown": markdown, "reused": False}
+            return {
+                **manifest,
+                "cv_markdown": markdown,
+                "llm_runtime_observations": runtime_observations,
+                "reused": False,
+            }
         pdf_status = "not_started"
         pdf_sha256 = ""
         render_acceptance_failed: dict[str, Any] = {}

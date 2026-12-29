@@ -737,8 +737,9 @@ def test_markdown_native_renderer_records_content_proof(
     assert len(raw_extractions) == int(raw_text is not None)
     if expected_visibility == "fail":
         assert result["diagnostic_code"] == "pdf_expected_text_missing"
-        assert any("sql" in error.lower() for error in result["expected_text_errors"])
+        assert result["expected_text_errors"] == ["expected Markdown text is missing from rendered PDF: sql"]
     else:
+        assert result.get("diagnostic_code") != "pdf_expected_text_missing"
         assert result["expected_text_errors"] == []
     proof = verify_render_proof(
         result,
