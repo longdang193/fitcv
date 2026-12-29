@@ -31,12 +31,13 @@ _YEAR_ALTERNATIVE = re.compile(r"\bor\s+later\b|\boder\s+später\b", re.I)
 # This exception can turn an OR from ambiguous into a hard exclusion. Only
 # grant it where the cited enrolment phrase has a compatible requirement
 # scope, not merely because the extractor labels a literal quote required.
-_PHD_REQUIREMENT_PREFIX = re.compile(
-    r"(?:(?:you\s+)?(?:are|must\s+be|need\s+to\s+be)|"
+_PHD_EXPLICIT_REQUIRED_PREFIX = re.compile(
+    r"(?:(?:you\s+)?(?:must\s+be|need\s+to\s+be)|"
     r"applicants?\s+must\s+be|candidates?\s+must\s+be|"
-    r"we\s+require|currently|(?:mandatory|required|essential|minimum)"
+    r"we\s+require|(?:mandatory|required|essential|minimum)"
     r"(?:\s+(?:qualifications?|requirements?|education))?\s*:?)", re.I
 )
+_PHD_NEUTRAL_PREFIX = re.compile(r"(?:you\s+)?are|currently", re.I)
 _OPTIONAL_EDUCATION_HEADING = re.compile(
     r"(?:preferred|optional|desirable|nice\s+to\s+have|ideally|idealerweise|"
     r"wünschenswert|von\s+vorteil)"
@@ -53,6 +54,8 @@ _REQUIRED_EDUCATION_HEADING = re.compile(
 _NON_DOCTORAL_PATH = re.compile(
     r"\b(?:master|bachelor)(?:['’]s)?\s+(?:degrees?|students?|candidates?|graduates?|programmes?|programs?|in)\b|"
     r"\b(?:master|bachelor)stud\w*\b|\b(?:[mb]\.\s*(?:sc|a)\.?)\b|"
+    r"\b(?:without|no)\s+(?:an?\s+)?(?:current\s+)?(?:ph\.?\s*d\.?|doctorate|doctoral\s+(?:degree|enrolment|enrollment))\b|"
+    r"\bnon[- ](?:ph\.?\s*d\.?|doctoral)\s+(?:applicants?|candidates?|students?)\b|"
     r"\b(?:equivalent|comparable|relevant)\s+(?:(?:industry|professional|work|research)\s+)?experience\b", re.I
 )
 _ALTERNATIVE_ELIGIBILITY = re.compile(
@@ -196,7 +199,8 @@ def _shared_doctoral_requirement_scope(source: str, start: int, end: int) -> boo
     # Do not split off internal punctuation or negation within its own clause.
     prefix = re.split(r"(?<=[.!?])\s+", line_prefix)[-1]
     prefix = _text(prefix).lstrip("•*-–— ").strip()
-    if prefix and not _PHD_REQUIREMENT_PREFIX.fullmatch(prefix):
+    explicit_required = bool(_PHD_EXPLICIT_REQUIRED_PREFIX.fullmatch(prefix))
+    if prefix and not explicit_required and not _PHD_NEUTRAL_PREFIX.fullmatch(prefix):
         return False
 
     # A parenthetical qualification or any unfinished same-sentence text may
@@ -216,7 +220,7 @@ def _shared_doctoral_requirement_scope(source: str, start: int, end: int) -> boo
     # Recognize the nearest explicit qualification heading, even when other
     # bullets intervene. An explicit mandatory prefix on this line overrides
     # an earlier heading, but an unqualified bullet under Preferred does not.
-    if not prefix:
+    if not explicit_required:
         for line in reversed(before.splitlines()[:-1] if line_prefix else before.splitlines()):
             heading = _text(line).strip("•*-–— ")
             if _OPTIONAL_EDUCATION_HEADING.fullmatch(heading):
@@ -227,7 +231,7 @@ def _shared_doctoral_requirement_scope(source: str, start: int, end: int) -> boo
     # The model can omit a separate, source-explicit alternative applicant
     # path. Inspect sentences/lines, not raw token proximity: mentioning a
     # degree or experience in unrelated narrative is not enough.
-    for segment in re.split(r"\n|(?<=[.!?])\s+", source):
+    for segment in re.split(r"\n|(?<!\bPh\.D\.)(?<!\b[MB]\.Sc\.)(?<!\b[MB]\.A\.)(?<=[.!?])\s+", source, flags=re.I):
         if _NON_DOCTORAL_PATH.search(segment) and _ALTERNATIVE_ELIGIBILITY.search(segment):
             return False
     return True
