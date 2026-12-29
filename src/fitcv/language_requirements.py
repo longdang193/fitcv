@@ -65,12 +65,13 @@ def language_mentioned(text: str, language: str) -> bool:
     return bool(language and re.search(_language_expression(language), text, re.I))
 
 
-def _mentioned_languages(text: str) -> set[str]:
+def mentioned_language_names(text: str) -> set[str]:
+    """Identify explicitly named supported languages as lowercase canonical names."""
     return {name for name in _ALIASES if re.search(_language_expression(name), text, re.I)}
 
 
 def multiple_languages_mentioned(text: str) -> bool:
-    return len(_mentioned_languages(text)) > 1
+    return len(mentioned_language_names(text)) > 1
 
 
 def _coordinated_language_quote(text: str, language: str) -> bool:
@@ -86,7 +87,7 @@ def _coordinated_language_quote(text: str, language: str) -> bool:
     return any(
         re.search(rf"{lang}{connector}{other}|{other}{connector}{lang}", text, re.I)
         and not re.search(rf"(?:{lang}|{other}){individual_modality}", text, re.I)
-        for name in _mentioned_languages(text) if name != canonical_language_name(language).casefold()
+        for name in mentioned_language_names(text) if name != canonical_language_name(language).casefold()
         for other in [_language_expression(name)]
     )
 
@@ -108,7 +109,7 @@ def explicit_language_level(evidence: Any, language: str, level: str) -> bool:
         # Adjacent attestation, e.g. German B2, English at C1 level, Deutschkenntnisse auf C1-Niveau.
         if re.search(rf"{lang}\s*[:(-]?\s*(?:(?:auf|at|mindestens|mind\.|at\s+least|minimum|level|Niveau)\s+)*{explicit}|{explicit}\s*[- ]?(?:Niveau|level)?\s*(?:in\s+)?{lang}", quote, re.I):
             return True
-        if len(_mentioned_languages(quote)) <= 1:
+        if len(mentioned_language_names(quote)) <= 1:
             return True
         levels = {x.casefold() for x in re.findall(r"(?<!\w)[ABC][12](?!\w)", quote, re.I)}
         # A separate adjacent qualitative requirement cannot acquire the
@@ -170,7 +171,7 @@ def attested_cefr_range_levels(evidence: Any, language: str) -> tuple[str, ...] 
         target_spans = _direct_cefr_spans(quote, language)
         other_spans = {
             span
-            for other in _mentioned_languages(quote) - {target_name}
+            for other in mentioned_language_names(quote) - {target_name}
             for span in _direct_cefr_spans(quote, other)
         }
         range_spans = {
@@ -226,7 +227,7 @@ def attested_cefr_range_is_preferred(evidence: Any, language: str) -> bool:
         if language_mentioned(clause, language)
     ]
     return bool(clauses) and all(
-        len(_mentioned_languages(clause)) <= 1
+        len(mentioned_language_names(clause)) <= 1
         and not re.search(mandatory, clause, re.I)
         and re.search(
             rf"{preferred}\s*[:\-]?\s*{range_phrase}"
@@ -261,7 +262,7 @@ def qualitative_language_level(evidence: Any, language: str) -> str:
             # but not 'Fluent English; German is a plus'.
             # A directly attached CEFR level scopes this member separately.
             # Do not import the peer's qualitative modifier into that fact.
-            shared = len(_mentioned_languages(quote)) <= 1 or (
+            shared = len(mentioned_language_names(quote)) <= 1 or (
                 _coordinated_language_quote(quote, language) and not _direct_cefr_spans(quote, language)
             )
             if shared and (len(matches) == 1 or (strongest == "very_good" and all(n in {"very_good", "good"} for n, _ in matches))):
@@ -301,11 +302,11 @@ def _language_has_only_alternative_witnesses(evidence: Any, language: str, peer:
             return False
         if peer is not None:
             # The entire record must belong to this same two-language choice.
-            if len(_mentioned_languages(quote)) > 2:
+            if len(mentioned_language_names(quote)) > 2:
                 return False
             peers = [_language_expression(peer)]
         else:
-            peers = [_language_expression(name) for name in _mentioned_languages(quote) - {target}]
+            peers = [_language_expression(name) for name in mentioned_language_names(quote) - {target}]
         if not any(_language_or_connects(quote, lang, other) or _language_or_connects(quote, other, lang)
                    for other in peers):
             return False
@@ -400,7 +401,7 @@ def language_only_requirement_wording(text: str, language: str, *, allow_coordin
         return False
     # A directly attached CEFR range may itself use "or", "to", or
     # "oder"; remove only that attested range before inspecting other scope.
-    names = _mentioned_languages(text) | {language} if allow_coordinated else {language}
+    names = mentioned_language_names(text) | {language} if allow_coordinated else {language}
     range_spans = {span for name in names if attested_cefr_range_levels(text, name)
                    for span in _direct_cefr_spans(text, name)
                    if re.fullmatch(_CEFR_RANGE, text[slice(*span)], re.I)}

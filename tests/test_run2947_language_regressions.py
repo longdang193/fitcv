@@ -232,3 +232,27 @@ def test_bliro_shared_qualification_retains_same_saved_language_gap():
     )
     assert result["evidence"]["required_group_count"] == 2
     assert result["evidence"]["required_language_gap_fraction"] == .5
+
+def test_mixed_and_parent_with_omitted_third_language_remains_deferred():
+    quote = GOOD_BANK + " und Spanisch"
+    requirements, clauses = _saved_compound(
+        quote, quote, "Du sprichst fließend Deutsch", "English", "fließend Deutsch"
+    )
+    retained, deferred = ranking_language_alias_projection(requirements, clauses)
+    assert retained == [requirements[1]]
+    assert deferred == 1
+
+    # A fully represented three-language conjunction can recover without
+    # inventing a missing requirement.
+    offset = 100 + quote.index("Spanisch")
+    requirements.append(_requirement("Spanish", quote))
+    clauses[0]["child_occurrence_ids"].append("es")
+    clauses.append(
+        {"occurrence_id": "es", "value": "Fluent Spanish", "required": True,
+         "source_grounding": "verified", "compound_child": True,
+         "source_spans": [{"source_field": "description", "text": "Spanisch",
+                           "start": offset, "end": offset + len("Spanisch")}]}
+    )
+    retained, deferred = ranking_language_alias_projection(requirements, clauses)
+    assert retained == requirements
+    assert deferred == 0

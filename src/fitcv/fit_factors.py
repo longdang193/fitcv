@@ -28,7 +28,8 @@ from typing import Any, Callable, Literal, TypedDict, cast
 from fitcv.contracts import is_suppressed_mandatory_alias, suppressed_mandatory_clause_aliases
 from fitcv.language_requirements import (
     attested_cefr_range_is_preferred, attested_cefr_range_minimum, canonical_language_name, explicit_language_level,
-    has_language_alternative, language_alternative_group, language_only_requirement_wording, qualitative_language_level,
+    has_language_alternative, language_alternative_group, language_only_requirement_wording, mentioned_language_names,
+    qualitative_language_level,
 )
 
 FactorId = Literal["location_fit", "language_fit"]
@@ -746,13 +747,18 @@ def ranking_language_alias_projection(
         members = set(matched_children)
         if len(members) != len(child_rows):
             continue
-        if members - suppressed and any(
-            not _attested_and_language_member(requirements[index], parent, matched_children[index])
-            for index in members & suppressed
-        ):
-            continue  # mixed recovery proves every sibling is within the same source scope
-        if len({canonical_language_name(requirements[i].get("language")) for i in members}) != len(members):
+        member_languages = {canonical_language_name(requirements[i].get("language")).casefold() for i in members}
+        if len(member_languages) != len(members):
             continue
+        if members - suppressed:
+            # Mixed recovery proves each child against the same single parent
+            # witness. Do not silently restore an incomplete language group.
+            # The retained-member matcher has validated this exact span.
+            if mentioned_language_names(parent["source_spans"][0]["text"]) != member_languages:
+                continue
+            if any(not _attested_and_language_member(requirements[index], parent, matched_children[index])
+                   for index in members & suppressed):
+                continue
         if any(requirements[i].get("extraction_status") != "complete"
                or requirements[i].get("requirement_type") != "required" for i in members):
             continue
