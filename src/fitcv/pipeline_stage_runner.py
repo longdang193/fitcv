@@ -639,9 +639,51 @@ def _execute_requirement_aware_shortlist_stage(
         # A verified literal fragment is not necessarily the complete clause.
         # Reject immediate additional scope (discipline, minimum future study,
         # full-time, location, etc.) unless explicitly preferred or illustrative.
-        prefix = source[max(0, start - 60):start].rsplit("\n", 1)[-1].casefold()
-        if re.search(r"\b(?:not required|not|no|nicht|kein\w*|optional|preferred|ideally|idealerweise|w\u00fcnschenswert)\s*[:\-]?\s*$", prefix):
+        # A trailing keyword check cannot establish positive polarity: e.g.
+        # "there is no need to be [currently enrolled in a degree program]"
+        # and "a full-time [currently enrolled student]". Accept only a
+        # complete neutral/affirmative lead-in on the source line, not an
+        # arbitrary truncated substring with unknown left-hand scope.
+        preceding, _, prefix = source[:start].rpartition("\n")
+        bullet = r"^\s*(?:(?:[-*\u2022\u25aa\u25cf]|\d+[.)])\s*)?"
+        prefix = re.sub(bullet, "", prefix.casefold()).strip()
+        heading = (r"(?:qualifikation(?:en)?|anforderungen|(?:dein|ihr) profil|your profile|"
+                   r"(?:required |minimum )?qualifications|(?:mandatory |minimum )?requirements)\s*:\s*")
+        affirmative = (r"(?:(?:du bist|sie sind|du musst|sie m\u00fcssen|you are|you must be|"
+                       r"(?:applicants|candidates) must be|must be|we are looking for|we seek)\s*)?"
+                       r"(?:(?:a|an)\s*)?")
+        if not re.fullmatch(rf"(?:{heading})?{affirmative}", prefix):
             return False
+
+        # Keep obvious optional-section headings from inheriting a mandatory
+        # typed leaf merely because its bullet starts on the following line.
+        # Stop at the next section boundary, not a random optional word in a
+        # previous bullet. This only inspects local source layout.
+        optional_heading = (r"(?:preferred|preferably|desirable|optional|nice[ -]to[ -]have|a plus|"
+                            r"ideally|idealerweise|vorzugsweise|w\u00fcnschenswert(?:e)?|von vorteil|"
+                            r"nice[ -]to[ -]haves|wunschprofil|not required|not necessary|nicht erforderlich|keine voraussetzung)"
+                            r"(?:\s+(?:qualifications|requirements|skills|experience|kenntnisse|qualifikationen|anforderungen))?\s*:?")
+        unsafe_scope = re.compile(
+            r"\b(?:not|no|nicht|kein\w*|optional|preferred|preferably|ideally|idealerweise|"
+            r"vorzugsweise|nice[ -]to[ -]have|full[- ]time|part[- ]time|vollzeit|doctoral|phd)\b",
+        )
+        for previous in reversed(preceding.splitlines()):
+            previous = previous.strip().casefold()
+            if not previous:
+                continue
+            if re.fullmatch(optional_heading, previous):
+                return False
+            if previous.endswith(":") or re.match(heading, previous):
+                if unsafe_scope.search(previous):
+                    return False
+                break
+            if re.match(r"^[-*\u2022\u25aa\u25cf]\s*|^\d+[.)]\s+", previous):
+                continue
+            # A non-list line that is not a standalone section label may
+            # be a wrapped lead-in. Fail closed on obvious modality/scope.
+            if not previous.endswith((".", "!", "?")) and unsafe_scope.search(previous):
+                return False
+            break
         tail = source[end:].split("\n", 1)[0].strip().casefold()
         tail = re.sub(r"^\((?:m/w/d|w/m/d|d/m/w|alle geschlechter)\)\s*", "", tail)
         if not tail or tail.startswith((".", "!", "?")):

@@ -267,6 +267,22 @@ def test_unqualified_enrollment_variants_and_truncated_scope_use_literal_source(
         ("Currently enrolled university student", "Currently enrolled university student", "Currently enrolled university student, and full-time enrollment is required and experience is preferred.", "U"),
         ("Currently enrolled university student", "Currently enrolled university student", "Currently enrolled university student, and experience is preferred.", "S"),
         ("Currently enrolled university student", "Currently enrolled university student", "Currently enrolled university student; any field of study can apply.", "S"),
+        ("Currently enrolled in a degree program", "currently enrolled in a degree program", "There is no need to be currently enrolled in a degree program.", "U"),
+        ("Currently enrolled student", "currently enrolled student", "You do not have to be a currently enrolled student.", "U"),
+        ("Currently enrolled student", "currently enrolled student", "Preferably a currently enrolled student.", "U"),
+        ("Currently enrolled student", "currently enrolled student", "We are looking for a full-time currently enrolled student.", "U"),
+        ("Currently enrolled student", "currently enrolled student", "Applicants must be a doctoral currently enrolled student.", "U"),
+        ("Currently enrolled student", "Currently enrolled student", "Preferred qualifications:\n- SQL\n- Currently enrolled student", "U"),
+        ("Currently enrolled student", "Currently enrolled student", "Preferably:\nCurrently enrolled student", "U"),
+        ("Currently enrolled student", "Currently enrolled student", "Not required:\nCurrently enrolled student", "U"),
+        ("Currently enrolled student", "Currently enrolled student", "Full-time enrollment:\nCurrently enrolled student", "U"),
+        ("Currently enrolled student", "currently enrolled student", "You do not have to be a\ncurrently enrolled student.", "U"),
+        ("Currently enrolled student", "currently enrolled student", "Applicants must be a full-time\ncurrently enrolled student.", "U"),
+        ("Currently enrolled student", "currently enrolled student", "You must be a currently enrolled student.", "S"),
+        ("Currently enrolled student", "currently enrolled student", "We are looking for a currently enrolled student.", "S"),
+        ("Currently enrolled in a degree program", "laufendes Studium", "Qualifikation: laufendes Studium, z. B. BWL oder Informatik", "S"),
+        ("Currently enrolled student", "Currently enrolled student", "Required qualifications:\n- SQL\n- Currently enrolled student", "S"),
+        ("Eingeschriebener Student", "eingeschriebener Student", "- Du bist eingeschriebener Student.", "S"),
     ]
     jobs = []
     for i, (wording, quote, source, _) in enumerate(cases):
