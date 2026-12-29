@@ -256,16 +256,41 @@ def _language_or_connects(quote: str, left: str, right: str) -> bool:
     ))
 
 
-def has_language_alternative(evidence: Any, language: str) -> bool:
-    """Identify a quoted language disjunction even if a model omitted a peer."""
+def _language_has_only_alternative_witnesses(evidence: Any, language: str, peer: str | None = None) -> bool:
+    """A whole language record is optional only when all its witnesses say so.
+
+    A literal OR connector is insufficient if that language occurs elsewhere
+    in the same quote, or another quote establishes it independently. Do not
+    collapse such a record with the peer or suppress its confirmed gap.
+    """
     target = canonical_language_name(language).casefold()
+    if not target:
+        return False
     lang = _language_expression(language)
-    return any(
-        _language_or_connects(quote, lang, peer) or _language_or_connects(quote, peer, lang)
-        for quote in _wording(evidence)
-        for other in _mentioned_languages(quote) - {target}
-        for peer in [_language_expression(other)]
-    )
+    witnessed = False
+    for quote in dict.fromkeys(_wording(evidence)):
+        mentions = len(re.findall(lang, quote, re.I))
+        if not mentions:
+            continue
+        witnessed = True
+        if mentions != 1:
+            return False
+        if peer is not None:
+            # The entire record must belong to this same two-language choice.
+            if len(_mentioned_languages(quote)) > 2:
+                return False
+            peers = [_language_expression(peer)]
+        else:
+            peers = [_language_expression(name) for name in _mentioned_languages(quote) - {target}]
+        if not any(_language_or_connects(quote, lang, other) or _language_or_connects(quote, other, lang)
+                   for other in peers):
+            return False
+    return witnessed
+
+
+def has_language_alternative(evidence: Any, language: str) -> bool:
+    """Identify a language only attested as a disjunction, even with an omitted peer."""
+    return _language_has_only_alternative_witnesses(evidence, language)
 
 
 def language_alternative_group(requirements: list[dict[str, Any]]) -> list[tuple[int, ...]]:
@@ -280,11 +305,13 @@ def language_alternative_group(requirements: list[dict[str, Any]]) -> list[tuple
         # Do not flatten a mixed group such as A or B and C into one OR.
         if len(indices) != 2:
             continue
-        languages = [_language_expression(str(requirements[index].get("language"))) for index in indices]
-        if len(_mentioned_languages(quote)) > 2:
+        left, right = (str(requirements[index].get("language") or "") for index in indices)
+        if not left or not right or canonical_language_name(left).casefold() == canonical_language_name(right).casefold():
             continue
-        if any(_language_or_connects(quote, left, right)
-               for left in languages for right in languages if left != right):
+        if (
+            _language_has_only_alternative_witnesses(requirements[indices[0]].get("evidence"), left, right)
+            and _language_has_only_alternative_witnesses(requirements[indices[1]].get("evidence"), right, left)
+        ):
             result.append(tuple(indices))
     return result
 

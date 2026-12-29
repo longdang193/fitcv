@@ -259,3 +259,50 @@ def test_satisfied_extracted_language_alternative_remains_met():
     evaluation = result["fit_factor_results"]["language_fit"]["evaluation"]
     assert evaluation["status"] == "pass"
     assert evaluation["evidence"]["required_language_gap_fraction"] == 0
+
+
+@pytest.mark.parametrize("alternative,separate_quote,missing_peer", [
+    ("German B2/C1 or English C1", False, False),
+    ("German B2 or English C1", False, False),
+    ("German B2/C1 or English C1", True, False),
+    ("German B2/C1 or English C1", False, True),
+    ("German B2/C1 or English C1", True, True),
+])
+def test_independent_mandatory_language_survives_disjunction(alternative, separate_quote, missing_peer):
+    independent = "German B2 required for client contact"
+    description = f"{alternative}; {independent}"
+    german = requirement(alternative if separate_quote else description, level="b2")
+    if separate_quote:
+        german["evidence"].append({"source_field": "description", "text": independent})
+    rows = [german]
+    if not missing_peer:
+        rows.append(requirement(alternative if separate_quote else description, name="English", level="c1"))
+    canonical = merge_scraped_and_enriched({"description": description}, {"language_requirements": rows})["language_requirements"]
+    assert all("alternative_group_id" not in row for row in canonical)
+    screened, profile, policy = factors(canonical)
+    assert screened["eligibility_decision"] == "retain"
+    eval_ = screened["fit_factor_results"]["language_fit"]["evaluation"]
+    gap = 1.0 if missing_peer else 0.5
+    assert eval_["status"] == "fail"
+    assert eval_["evidence"]["required_language_gap_fraction"] == gap
+    config = {"eligibility_policy": policy, "ranking_policy": RANKING,
+              "ranking_contract": build_ranking_contract_context(
+                  RANKING, eligibility_policy=policy, eligibility_policy_fingerprint="fixture"),
+              "valid_location_types": []}
+    ranked = build_ranking_features(
+        [{"job_url": "https://example.test/independent-language", "run_job_id": "fixture-independent",
+          "title": "Data Intern", "raw_job_fingerprint": "fixture",
+          "language_requirements": canonical, **screened}],
+        [{"run_job_id": "fixture-independent", "ai_score": .62, "score_status": "valid"}],
+        profile, config,
+    )[0]
+    assert ranked["language_penalty"] == pytest.approx(.1 * gap)
+    assert ranked["baseline_fit"] == pytest.approx(.62 - .1 * gap)
+    assert ranked["eligibility_decision"] == "retain"
+
+
+def test_independent_english_does_not_make_german_disjunct_mandatory():
+    quote = "German B2/C1 or English C1; English C1 required for customer contact"
+    result, *_ = factors([requirement(quote), requirement(quote, name="English")])
+    evidence = result["fit_factor_results"]["language_fit"]["evaluation"]["evidence"]
+    assert evidence["required_language_gap_fraction"] == 0
