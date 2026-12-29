@@ -146,6 +146,7 @@ def _prompt_values(
         state.get("selected_evidence", []), state.get("evidence_selection_summary", {}),
         state.get("requirement_context", {}),
     )
+    current_corrections = set(_strings(state.get("corrections")))
     values = {
         "title": state.get("job_title", ""),
         "description": state.get("job_description", ""),
@@ -158,6 +159,10 @@ def _prompt_values(
         "current_draft": state.get("cv_markdown", ""),
         "check_errors": state.get("check_errors", []),
         "corrections": state.get("corrections", []),
+        "prior_revision_guardrails": [
+            item for item in _strings(state.get("revision_guardrails"))
+            if item not in current_corrections
+        ],
         "revision_count": state.get("revision_count", 0),
         "required_sections": required_sections,
         "selected_evidence": compact_json(evidence),
@@ -479,6 +484,37 @@ def _append_validator_feedback(markdown: str, result: dict[str, Any]) -> str:
     return f"{markdown.rstrip()}\n\n<!--\n" + "\n".join(lines) + "\n-->\n"
 
 
+def compact_overlong_summary(markdown: str) -> str:
+    """Apply a few meaning-preserving grammatical contractions, or do nothing.
+
+    This is not a truncator or a substitute for the independent Validator. All
+    other sections remain byte-identical; if these lexical contractions do not
+    meet the hard word budget, keep the exact original for normal revision.
+    Only the canonical renderer's single plain-text summary is eligible.
+    """
+    match = re.search(r"(?m)^## Summary\n\n([^\n]+)(?=\n\n(?:## |\Z)|\Z)", markdown)
+    if match is None or markdown.count("\n## Summary\n") != 1:
+        return markdown
+    original = match[1]
+    if len(original.split()) <= 50 or any(char in original for char in ('"', "\u201c", "\u201d", "\u201e", "`", "\\")):
+        return markdown
+    condensed = re.sub(
+        r"^((?:M\.\s*Sc\.|B\.\s*Sc\.) student in [^,;.!?]+?) with experience in\b",
+        r"\1, experienced in", original,
+    )
+    condensed = re.sub(
+        r"(\bwith (?:\d+|one|two|three|four|five|six|seven|eight|nine|ten) years) of experience\b",
+        r"\1' experience", condensed,
+    )
+    # The aspiration remains explicit; the preceding clause already names the
+    # strengths to which this conventional anaphoric phrase refers.
+    condensed = condensed.replace("; seeks to contribute these strengths to ", "; seeks to contribute to ")
+    condensed = re.sub(r"\bin order to\b", "to", condensed)
+    if len(condensed.split()) > 50 or condensed == original:
+        return markdown
+    return markdown[:match.start(1)] + condensed + markdown[match.end(1):]
+
+
 def build_runtime_workflow(
     config: dict[str, Any], *, adapter: Any = None, artifact_dir: Path | None = None,
     input_fingerprint: str = "", attempt_id: str = "", checkpointer: Any = None,
@@ -556,6 +592,7 @@ def build_runtime_workflow(
                 markdown = render_cv_template(
                     CvTemplateContent.model_validate(value), profile, catalog=catalog,
                 ).strip()
+                markdown = compact_overlong_summary(markdown)
             except ValueError as exc:
                 # Validation errors include input excerpts by default; don't expose candidate data in the manifest.
                 raise CvWorkflowTechnicalError(f"{_STRUCTURED_COMPOSE_PROMPT}:template_content_invalid") from exc
@@ -568,7 +605,10 @@ def build_runtime_workflow(
             )
             _persist_stage_checkpoint(
                 artifact_dir, input_fingerprint, "composer", markdown,
-                {"revision_count": int(state.get("revision_count") or 0)},
+                {
+                    "revision_count": int(state.get("revision_count") or 0),
+                    "revision_guardrails": _strings(state.get("revision_guardrails")),
+                },
                 attempt_id,
             )
         return markdown
@@ -625,7 +665,7 @@ def cv_workflow_contract_fingerprints(config: dict[str, Any]) -> dict[str, str]:
         name: hashlib.sha256((prompt_dir / filename).read_bytes()).hexdigest()
         for name, filename in _cv_prompt_resource_files(config).items()
     })
-    prompt_hashes["verification_contract"] = "cv_workflow_verification_v3_compact_proof"
+    prompt_hashes["verification_contract"] = "cv_workflow_verification_v4_revision_convergence"
     return prompt_hashes
 
 
@@ -856,6 +896,7 @@ def run_cv_workflow(
     if "composer" in cached_stages:
         state["cv_markdown"] = cached_stages["composer"]["content"]
         state["revision_count"] = int(cached_stages["composer"].get("revision_count") or 0)
+        state["revision_guardrails"] = _strings(cached_stages["composer"].get("revision_guardrails"))
         _persist_round_draft(
             destination, fingerprint, attempt_id, state["revision_count"], state["cv_markdown"]
         )

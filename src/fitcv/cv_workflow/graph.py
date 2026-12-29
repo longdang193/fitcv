@@ -37,6 +37,7 @@ class CvWorkflowState(TypedDict, total=False):
     cv_markdown: str
     verdict: Verdict | Literal[""]
     corrections: list[str]
+    revision_guardrails: list[str]
     warnings: list[str]
     research_warnings: list[str]
     validator_warnings: list[str]
@@ -189,6 +190,12 @@ def build_cv_workflow(
         return {
             "verdict": verdict,
             "corrections": corrections,
+            # Keep previous material feedback for the Composer only. A later
+            # local check may prevent validation, and must reset the *current*
+            # verdict, not erase edits the last independent Validator required.
+            "revision_guardrails": list(dict.fromkeys([
+                *_strings(state.get("revision_guardrails")), *corrections
+            ])),
             "validator_warnings": validator_warnings,
             "application_requirements": application_requirements,
             "validated_draft_sha256": hashlib.sha256(str(state.get("cv_markdown") or "").encode("utf-8")).hexdigest(),
