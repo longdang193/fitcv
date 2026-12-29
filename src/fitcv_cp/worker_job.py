@@ -2576,7 +2576,7 @@ def _build_cv_generation_debug_payload(
         ).strip()
         raw_facts = raw_error.get("facts") if isinstance(raw_error.get("facts"), dict) else {}
         safe_facts: dict[str, Any] = {}
-        for key in ("diagnostic_ref", "detail_length", "exception_type", "field", "expected_type", "observed_type", "attempt_count", "occurrence_id"):
+        for key in ("diagnostic_ref", "detail_length", "exception_type", "field", "expected_type", "observed_type", "attempt_count", "occurrence_id", "prompt_id", "prompt_bytes", "limit_bytes"):
             value = raw_facts.get(key)
             if value is None:
                 continue
@@ -2584,13 +2584,15 @@ def _build_cv_generation_debug_payload(
                 if isinstance(value, str) and re.fullmatch(r"[0-9a-f]{16}", value):
                     safe_facts[key] = value
                 continue
-            if key in {"detail_length", "attempt_count"}:
+            if key in {"detail_length", "attempt_count", "prompt_bytes", "limit_bytes"}:
                 if isinstance(value, int) and not isinstance(value, bool):
                     safe_facts[key] = max(0, value)
                 continue
             if key == "occurrence_id":
                 if isinstance(value, str) and re.fullmatch(r"[0-9a-f]{32}", value):
                     safe_facts[key] = value
+                continue
+            if key == "prompt_id" and not re.fullmatch(r"[A-Za-z0-9_.-]{1,128}", str(value)):
                 continue
             safe_facts[key] = str(value)[:128]
         raw_source = raw_error.get("source")
@@ -2691,6 +2693,51 @@ def _build_cv_generation_debug_payload(
         }:
             sanitized.pop("render_proof_rejection_reason", None)
         sanitized.pop("error_message", None)
+        # A later local guard/validator failure must not erase consumption from
+        # earlier successful calls. Retain bounded usage and routing metadata,
+        # not raw prompts, text, provider error bodies or arbitrary nested fields.
+        def safe_identifier(value: Any) -> str | None:
+            return value if isinstance(value, str) and re.fullmatch(r"[A-Za-z0-9_./:-]{1,128}", value) else None
+
+        def safe_counts(value: Any, keys: tuple[str, ...]) -> dict[str, int]:
+            return {key: value[key] for key in keys
+                    if isinstance(value, dict) and isinstance(value.get(key), int)
+                    and not isinstance(value[key], bool) and value[key] >= 0}
+
+        observations = []
+        for observation in list(record.get("llm_runtime_observations") or []):
+            if not isinstance(observation, dict) or not isinstance(observation.get("evidence"), dict):
+                continue
+            evidence = observation["evidence"]
+            provenance = evidence.get("provenance")
+            telemetry = evidence.get("telemetry")
+            usage = telemetry.get("usage") if isinstance(telemetry, dict) else None
+            if evidence.get("status") != "succeeded":
+                continue
+            safe_usage: dict[str, Any] = safe_counts(usage, ("input_tokens", "output_tokens", "total_tokens"))
+            for key, fields in (
+                ("input_tokens_details", ("cached_tokens", "cache_write_tokens")),
+                ("output_tokens_details", ("reasoning_tokens",)),
+            ):
+                details = safe_counts(usage.get(key) if isinstance(usage, dict) else None, fields)
+                if details:
+                    safe_usage[key] = details
+            safe_provenance: dict[str, Any] = safe_counts(provenance, ("latency_ms", "attempt_count", "http_request_count"))
+            if isinstance(provenance, dict):
+                safe_provenance.update({key: value for key in ("provider", "model", "routing_part", "adapter", "runtime_path", "wire_api")
+                                        if (value := safe_identifier(provenance.get(key))) is not None})
+            projected: dict[str, Any] = {key: value for key in ("scope_key", "prompt_id", "contract_version")
+                         if (value := safe_identifier(observation.get(key))) is not None}
+            projected.update(safe_counts(observation, ("invocation_index", "revision_count")))
+            projected["evidence"] = {
+                "contract_version": "llm_runtime_evidence_v1",
+                "status": "succeeded",
+                "provenance": safe_provenance,
+                "telemetry": {"usage": safe_usage},
+            }
+            observations.append(projected)
+        if observations:
+            sanitized["llm_runtime_observations"] = observations
         trace = record.get("cv_generation_trace")
         if isinstance(trace, dict):
             safe_trace: dict[str, Any] = {}

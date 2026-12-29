@@ -51,6 +51,16 @@ class CvWorkflowTechnicalError(RuntimeError):
     pass
 
 
+class CvProofPacketTooLarge(CvWorkflowTechnicalError):
+    def __init__(self, prompt_id: str, prompt_bytes: int, limit_bytes: int):
+        super().__init__(f"{prompt_id}:proof_packet_too_large")
+        self.facts = {
+            "prompt_id": prompt_id,
+            "prompt_bytes": prompt_bytes,
+            "limit_bytes": limit_bytes,
+        }
+
+
 def _has_usable_cv_content(markdown: str) -> bool:
     return bool(re.sub(r"<!--.*?(?:-->|$)", "", markdown, flags=re.DOTALL).strip())
 
@@ -215,8 +225,9 @@ def _invoke_agent(
     else:
         instructions = "Return only the requested Markdown artifact."
     rendered = render_prompt(prompt_id, values)
-    if len(rendered.text.encode("utf-8")) > MAX_CV_PROMPT_BYTES:
-        raise CvWorkflowTechnicalError(f"{prompt_id}:proof_packet_too_large")
+    prompt_bytes = len(rendered.text.encode("utf-8"))
+    if prompt_bytes > MAX_CV_PROMPT_BYTES:
+        raise CvProofPacketTooLarge(prompt_id, prompt_bytes, MAX_CV_PROMPT_BYTES)
     request = LlmTaskRequest(
         routing_part="cv_generation_structured_write",
         prompt=rendered.text,
@@ -979,6 +990,8 @@ def run_cv_workflow(
             "outcome": retained_outcome if checksum else "generation_failed",
             "termination_reason": retained_feedback["termination_reason"] if checksum else "workflow_technical_failure",
             "error": str(exc),
+            **({"error_code": "proof_packet_too_large", "error_facts": exc.facts}
+               if isinstance(exc, CvProofPacketTooLarge) else {}),
             "input_fingerprint": fingerprint,
             "attempt_id": attempt_id,
             "cv_sha256": checksum,

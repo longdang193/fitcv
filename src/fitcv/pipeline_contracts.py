@@ -146,6 +146,7 @@ _DIAGNOSTIC_DEFINITIONS: tuple[DiagnosticDefinition, ...] = (
     _diagnostic_definition("timeout", DiagnosticCategory.PROVIDER, producer="provider", precedence=72, retryable=True, terminal=False),
     _diagnostic_definition("empty_output", DiagnosticCategory.GENERATION, producer="generator", precedence=80),
     _diagnostic_definition("generation_failed", DiagnosticCategory.GENERATION, producer="generator", precedence=81),
+    _diagnostic_definition("proof_packet_too_large", DiagnosticCategory.GENERATION, producer="generator", precedence=80),
     _diagnostic_definition("template_violation", DiagnosticCategory.STRUCTURAL, producer="generator", precedence=82),
     _diagnostic_definition("markdown_structure_violation", DiagnosticCategory.STRUCTURAL, producer="validator", precedence=82),
     _diagnostic_definition("estimated_length_exceeded", DiagnosticCategory.QUALITY, severity=DiagnosticSeverity.WARNING, blocking=False, terminal=False, producer="quality_gate", precedence=200),

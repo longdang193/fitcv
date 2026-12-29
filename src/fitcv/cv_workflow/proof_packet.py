@@ -36,10 +36,77 @@ def _group_evidence_findings(value: list[Any]) -> list[Any]:
     return result
 
 
+def _group_occurrence_links(value: list[Any]) -> list[Any]:
+    """Group identical evidence facts across occurrence links, not across decisions.
+
+    An occurrence link is a relation; all non-link fields (including integrity
+    hashes, provenance, reviewed state, qualifiers and contradiction) remain
+    exact. Unknown or differently shaped entries retain their original form.
+    """
+    grouped: dict[str, dict[str, Any]] = {}
+    result: list[Any] = []
+    for item in value:
+        if (
+            not isinstance(item, dict)
+            or not isinstance(item.get("occurrence_id"), str)
+            or not item["occurrence_id"]
+            or not isinstance(item.get("evidence_id"), str)
+            or not item["evidence_id"]
+            or "occurrence_links" in item
+            or "occurrence_ids" in item
+            or "occurrence_ids_group" in item
+            or "requirement_ids_equal_occurrence_ids" in item
+            or ("requirement_id" in item and not isinstance(item["requirement_id"], str))
+        ):
+            result.append(_compact(item))
+            continue
+        fields = {k: _compact(v) for k, v in item.items() if k not in {"occurrence_id", "requirement_id"}}
+        has_requirement = "requirement_id" in item
+        same_requirement = has_requirement and item["requirement_id"] == item["occurrence_id"]
+        # Keep distinct requirement identities paired instead of introducing a
+        # cartesian product. Missing IDs and equal IDs are not interchangeable.
+        mode = "same" if same_requirement else "paired" if has_requirement else "occurrence"
+        key = json.dumps([mode, fields], ensure_ascii=False, sort_keys=True, default=str, separators=(",", ":"))
+        if key not in grouped:
+            link_key = "occurrence_links" if mode == "paired" else "occurrence_ids"
+            row = {**fields, link_key: []}
+            if mode == "same":
+                row["requirement_ids_equal_occurrence_ids"] = True
+            grouped[key] = row
+            result.append(row)
+        row = grouped[key]
+        if mode == "paired":
+            row["occurrence_links"].append({"occurrence_id": item["occurrence_id"], "requirement_id": item["requirement_id"]})
+        else:
+            row["occurrence_ids"].append(item["occurrence_id"])
+    # A singleton need not incur a new representation or instruction burden.
+    # Preserve the grouped representation only if it can save repeated facts.
+    grouped_row_ids = {id(row) for row in grouped.values()}
+    for index, row in enumerate(result):
+        if not isinstance(row, dict):
+            continue
+        if id(row) not in grouped_row_ids:
+            continue
+        if "occurrence_ids" in row and len(row["occurrence_ids"]) == 1:
+            row = dict(row)
+            row["occurrence_id"] = row.pop("occurrence_ids")[0]
+            if row.pop("requirement_ids_equal_occurrence_ids", False):
+                row["requirement_id"] = row["occurrence_id"]
+            result[index] = row
+        elif "occurrence_links" in row and len(row["occurrence_links"]) == 1:
+            row = dict(row)
+            row.update(row.pop("occurrence_links")[0])
+            result[index] = row
+    return result
+
+
 def _compact_manifest(value: dict[str, Any]) -> dict[str, Any]:
     # Fingerprints/display rows are audit material. Missing evidence revision
     # or hash must remain visible as an integrity limitation, with exact refs.
-    output = {k: _compact(v) for k, v in value.items() if k not in {"display_references", "invalid_references"}}
+    output = {k: _compact(v) for k, v in value.items() if k not in {"display_references", "invalid_references", "references"}}
+    if "references" in value:
+        references = value["references"]
+        output["references"] = _group_occurrence_links(references) if isinstance(references, list) else _compact(references)
     invalid = value.get("invalid_references")
     if isinstance(invalid, list):
         output["invalid_reference_count"] = len(invalid)
@@ -61,13 +128,74 @@ def _compact(value: Any) -> Any:
             continue
         if key == "evidence_manifest" and isinstance(item, dict):
             output[key] = _compact_manifest(item)
-        elif key in {"evidence_findings", "requirement_coverage", "qualifiers"} and isinstance(item, list):
+        elif key == "requirement_coverage" and isinstance(item, list):
+            # Choose the smaller lossless axis: dense evidence-per-occurrence
+            # and occurrence-per-evidence workloads have different shapes.
+            by_occurrence = _group_occurrence_links(item)
+            by_evidence = _group_evidence_findings(item)
+            output[key] = min((by_occurrence, by_evidence), key=lambda rows: len(compact_json(rows).encode("utf-8")))
+        elif key in {"evidence_findings", "qualifiers"} and isinstance(item, list):
             output[key] = _group_evidence_findings(item)
         elif key in {"name", "business_value"} and item == value.get("text"):
             continue
         else:
             output[key] = _compact(item)
     return output
+
+
+def _intern_context_id_lists(context: dict[str, Any]) -> dict[str, Any]:
+    """Intern repeated exact long ID lists; preserve identity, order, and multiplicity."""
+    from collections import Counter
+
+    fields = ("evidence_ids", "occurrence_ids")
+    counts: Counter[tuple[str, ...]] = Counter()
+
+    def collect(value: Any) -> None:
+        if isinstance(value, dict):
+            for key, child in value.items():
+                if (
+                    key in fields
+                    and f"{key}_group" not in value
+                    and isinstance(child, list)
+                    and len(child) >= 8
+                    and all(isinstance(item, str) for item in child)
+                ):
+                    counts[tuple(child)] += 1
+                collect(child)
+        elif isinstance(value, list):
+            for child in value:
+                collect(child)
+
+    if "proof_id_groups" in context:
+        return context
+    collect(context)
+    groups = {ids: f"ids_{number}" for number, ids in enumerate(
+        (ids for ids, count in counts.items() if count > 1), 1
+    )}
+    if not groups:
+        return context
+
+    def project(value: Any) -> Any:
+        if isinstance(value, list):
+            return [project(child) for child in value]
+        if not isinstance(value, dict):
+            return value
+        result = {key: project(child) for key, child in value.items()}
+        for key in fields:
+            ids = value.get(key)
+            if (
+                isinstance(ids, list)
+                and all(isinstance(item, str) for item in ids)
+                and tuple(ids) in groups
+                and f"{key}_group" not in result
+            ):
+                result.pop(key)
+                result[f"{key}_group"] = groups[tuple(ids)]
+        return result
+
+    packed = project(context)
+    packed["proof_id_groups"] = {group: list(ids) for ids, group in groups.items()}
+    return packed
 
 
 def cv_prompt_proof_packet(
@@ -132,7 +260,7 @@ def cv_prompt_proof_packet(
                     health.append(status)
         if health:
             context["semantic_retrieval_health"] = health
-    return compact_evidence, compact_summary, context
+    return compact_evidence, compact_summary, _intern_context_id_lists(context)
 
 
 def compact_cv_profile(profile: dict[str, Any]) -> dict[str, Any]:

@@ -3037,8 +3037,10 @@ def _adapt_cv_workflow_result(
                 "code": (
                     "insufficient_attributable_evidence"
                     if insufficient_evidence
-                    else str(workflow_result.get("reason") or workflow_result.get("error") or "workflow_technical_failure")
+                    else str(workflow_result.get("error_code") or workflow_result.get("reason") or workflow_result.get("error") or "workflow_technical_failure")
                 ),
+                **({"facts": dict(workflow_result["error_facts"])}
+                   if isinstance(workflow_result.get("error_facts"), dict) else {}),
             }
             if status in {"generation_failed", "not_validated"}
             and (
