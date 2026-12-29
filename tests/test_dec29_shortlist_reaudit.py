@@ -258,6 +258,15 @@ def test_unqualified_enrollment_variants_and_truncated_scope_use_literal_source(
         ("Eingeschriebener Student", "Du bist eingeschriebener Student", "Idealerweise: Du bist eingeschriebener Student", "U"),
         ("Currently enrolled university student", "Currently enrolled university student", "Currently enrolled university student is not required.", "U"),
         ("Currently enrolled university student", "Currently enrolled university student", "Not Currently enrolled university student.", "U"),
+        ("Currently enrolled in a degree program", "Currently enrolled in a degree program", "Currently enrolled in a degree program, ideally in engineering, with at least two semesters remaining.", "U"),
+        ("Currently enrolled in a degree program", "Currently enrolled in a degree program", "Currently enrolled in a degree program, ideally in engineering and with at least two semesters remaining.", "U"),
+        ("Eingeschriebener Student", "Du bist eingeschriebener Student", "Du bist eingeschriebener Student, idealerweise in BWL, mit mindestens zwei verbleibenden Semestern.", "U"),
+        ("Currently enrolled university student", "Currently enrolled university student", "Currently enrolled university student; any field of study can apply; minimum two semesters remaining.", "U"),
+        ("Currently enrolled university student", "Currently enrolled university student", "Currently enrolled university student, and full-time enrollment is required, experience is preferred.", "U"),
+        ("Currently enrolled in a degree program", "Currently enrolled in a degree program", "Currently enrolled in a degree program, ideally in engineering.", "S"),
+        ("Currently enrolled university student", "Currently enrolled university student", "Currently enrolled university student, and full-time enrollment is required and experience is preferred.", "U"),
+        ("Currently enrolled university student", "Currently enrolled university student", "Currently enrolled university student, and experience is preferred.", "S"),
+        ("Currently enrolled university student", "Currently enrolled university student", "Currently enrolled university student; any field of study can apply.", "S"),
     ]
     jobs = []
     for i, (wording, quote, source, _) in enumerate(cases):

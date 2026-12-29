@@ -642,7 +642,7 @@ def _execute_requirement_aware_shortlist_stage(
         prefix = source[max(0, start - 60):start].rsplit("\n", 1)[-1].casefold()
         if re.search(r"\b(?:not required|not|no|nicht|kein\w*|optional|preferred|ideally|idealerweise|w\u00fcnschenswert)\s*[:\-]?\s*$", prefix):
             return False
-        tail = source[end:end + 180].split("\n", 1)[0].strip().casefold()
+        tail = source[end:].split("\n", 1)[0].strip().casefold()
         tail = re.sub(r"^\((?:m/w/d|w/m/d|d/m/w|alle geschlechter)\)\s*", "", tail)
         if not tail or tail.startswith((".", "!", "?")):
             return not bool(re.match(r"^\.?\s*(?:is not required|not necessary|nicht erforderlich)\b", tail))
@@ -664,12 +664,27 @@ def _execute_requirement_aware_shortlist_stage(
                         and source[a:b].strip().rstrip(".!?").casefold() == conjunct[1]
                         and source[end:a].strip().casefold() in {"und", "and"}):
                         return True
-        return bool(re.match(
-            r"^(?:,|[-\u2013\u2014])\s*(?:(?:ideally|idealerweise|vorzugsweise|gern|zum beispiel|for example)\b|z\.\s*b\.(?:\s|$))"
-            r"|^;\s*any field of study (?:is eligible|can apply)\b"
-            r"|^,\s*and [^.;]{1,80} is (?:an advantage|preferred|optional)\b",
-            tail,
-        ))
+        # A preference marker alone does not establish that the remaining
+        # clause is optional. Only accept a complete, simple preference/example
+        # phrase; additional conjuncts, clauses and scope markers need their
+        # own evidence rather than inheriting the generic enrollment proof.
+        suffix = tail.rstrip(".!?").strip()
+        preference = re.fullmatch(
+            r"(?:,|[-\u2013\u2014])\s*(?:(?:ideally|idealerweise|vorzugsweise|gern|zum beispiel|for example)\b|z\.\s*b\.)"
+            r"\s+([^,;.!?()\d]+)", suffix,
+        )
+        extra_scope = re.compile(
+            r"\b(?:and|und|but|aber|with|mit|for|fuer|für|must|muss|müssen|minimum|mindestens|"
+            r"semester\w*|remaining|noch|required|erforderlich|verpflichtend|full[- ]time|vollzeit)\b",
+        )
+        if preference:
+            return not bool(extra_scope.search(preference[1]))
+        optional_conjunct = re.fullmatch(
+            r",\s*and ([^,;.!?()\d]{1,80}) is (?:an advantage|preferred|optional)", suffix,
+        )
+        if optional_conjunct:
+            return not bool(extra_scope.search(optional_conjunct[1]))
+        return bool(re.fullmatch(r";\s*any field of study (?:is eligible|can apply)", suffix))
 
     def enrollment_assessment_rows(job: Mapping[str, Any], allowed_occurrence_ids: set[str] | None) -> list[dict[str, Any]]:
         active_evidence = [item for item in evidence_projection.get("items") or []
