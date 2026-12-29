@@ -2359,6 +2359,10 @@ def _build_late_stage_reuse_metrics(
         "cv_generation": {
             "reused_rows": reused_cv_generations,
             "fresh_rows": fresh_cv_generations,
+            "retained_prior_artifact_rows": sum(
+                1 for row in generation_attempted_rows
+                if str(row.get("cv_generation_reuse_status") or "") == "retained_prior_artifact"
+            ),
             "total_rows": len(generation_attempted_rows),
             "reuse_rate": _safe_rate(reused_cv_generations, len(generation_attempted_rows)),
         },
@@ -3024,6 +3028,11 @@ def _adapt_cv_workflow_result(
         attempt_id = workflow_result.get("last_attempt_id")
         if isinstance(attempt_id, str) and re.fullmatch(r"[a-f0-9]{32}", attempt_id):
             retained_attempt["attempt_id"] = attempt_id
+    quality_warnings = list(workflow_result.get("warnings") or [])
+    if retained_attempt is not None:
+        notice = f"Regeneration failed ({retained_attempt['code']}); previous CV retained."
+        if notice not in quality_warnings:
+            quality_warnings.append(notice)
     return {
         "status": status,
         "markdown_native": True,
@@ -3043,7 +3052,7 @@ def _adapt_cv_workflow_result(
         "termination_context": termination_context or None,
         "evidence_used": list(selected_evidence or []),
         "gap_summary": dict(gap_summary or {}),
-        "quality_warnings": list(workflow_result.get("warnings") or []),
+        "quality_warnings": quality_warnings,
         "application_requirements": list(workflow_result.get("application_requirements") or []),
         "pdf_status": pdf_status,
         "render_acceptance": dict(workflow_result.get("render_acceptance") or {}),
@@ -4841,6 +4850,10 @@ def _build_stage_transition_artifacts(
         "fresh_rows": sum(
             1 for record in cv_generation_debug_records
             if str(record.get("cv_generation_reuse_status") or "") == "fresh_compute"
+        ),
+        "retained_prior_artifact_rows": sum(
+            1 for record in cv_generation_debug_records
+            if str(record.get("cv_generation_reuse_status") or "") == "retained_prior_artifact"
         ),
         "total_rows": sum(
             1 for record in cv_generation_debug_records

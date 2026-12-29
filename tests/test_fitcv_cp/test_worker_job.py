@@ -7044,6 +7044,7 @@ def test_execute_manual_cv_generation_unranked_preserves_artifacts_and_handles_p
         assert retained["cv_generation_reuse_status"] == "retained_prior_artifact"
         assert retained["cv_markdown"] == v3["cv_markdown"]
         assert retained["quality_warnings"]["last_attempt_failure"]["facts"]["prompt_bytes"] == 700000
+        assert "Regeneration failed (proof_packet_too_large); previous CV retained." in retained["quality_warnings"]["warnings"]
         projected_job = sqlite_store.get_run_job("run-worker-unranked", "rj-unranked-1")
         assert projected_job["latest_cv_attempt_status"] == "generation_failed"
         assert projected_job["last_attempt_error"] == "proof_packet_too_large"
