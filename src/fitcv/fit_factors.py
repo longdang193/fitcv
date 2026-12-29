@@ -25,6 +25,7 @@ import re
 import unicodedata
 from typing import Any, Callable, Literal, TypedDict, cast
 
+from fitcv.contracts import is_suppressed_mandatory_alias, suppressed_mandatory_clause_aliases
 from fitcv.language_requirements import (
     canonical_language_name, explicit_language_level, language_alternative_group, qualitative_language_level,
 )
@@ -599,6 +600,106 @@ def _group_language_truths(requirements: list[Any], context: CandidateFitContext
                 "alternative_members": members,
             })
     return outcomes
+
+
+def ranking_language_alias_projection(
+    requirements: list[dict[str, Any]], clauses: list[dict[str, Any]]
+) -> tuple[list[dict[str, Any]], int]:
+    """Restore only source-verified, wholly language AND/OR groups for ranking.
+
+    Screening suppresses flat aliases to keep compound requirements atomic.
+    A separate ranking-only assessment can recover exact typed language facts,
+    but must not turn a mixed, unverified or ambiguous OR into a hard gap.
+    """
+    aliases = suppressed_mandatory_clause_aliases(clauses)
+    suppressed = {
+        index for index, row in enumerate(requirements)
+        if is_suppressed_mandatory_alias(row, aliases, language=True)
+    }
+    if not suppressed:
+        return requirements, 0
+    # An occurrence must resolve to one unique row. Duplicate IDs are ambiguous.
+    by_id: dict[str, list[dict[str, Any]]] = {}
+    child_reference_count: dict[str, int] = {}
+    for row in clauses:
+        for child in row.get("child_occurrence_ids") or []:
+            if isinstance(child, str):
+                child_reference_count[child] = child_reference_count.get(child, 0) + 1
+        identity = str(row.get("occurrence_id") or row.get("clause_id") or "")
+        if identity:
+            by_id.setdefault(identity, []).append(row)
+    restored: set[int] = set()
+    alternatives = language_alternative_group(requirements)
+    for parent in clauses:
+        operator = str(parent.get("compound_operator") or "").upper()
+        children = parent.get("child_occurrence_ids") or []
+        if (operator not in {"AND", "OR"} or not isinstance(children, list)
+            or len(children) < 2 or not all(isinstance(child, str) for child in children)
+            or len(set(children)) != len(children)
+            or any(child_reference_count.get(child) != 1 for child in children)
+            or parent.get("required") is not True or parent.get("source_grounding") != "verified"):
+            continue
+        child_rows = [by_id[child][0] for child in children if len(by_id.get(child, [])) == 1]
+        if len(child_rows) != len(children) or any(
+            child.get("required") is not True or child.get("source_grounding") != "verified"
+            or child.get("compound_operator") or child.get("child_occurrence_ids") for child in child_rows
+        ):
+            continue
+        members: set[int] = set()
+        for child in child_rows:
+            child_aliases = {key: [alias for alias in values if alias.clause is child]
+                             for key, values in aliases.items()}
+            matches = [index for index in suppressed if is_suppressed_mandatory_alias(
+                requirements[index], child_aliases, language=True
+            )]
+            if len(matches) != 1 or matches[0] in members:
+                break
+            members.add(matches[0])
+        if len(members) != len(child_rows):
+            continue
+        if len({canonical_language_name(requirements[i].get("language")) for i in members}) != len(members):
+            continue
+        if any(requirements[i].get("extraction_status") != "complete"
+               or requirements[i].get("requirement_type") != "required" for i in members):
+            continue
+        # Reject overlapping references to another ambiguous/unverified group.
+        valid_rows = {id(parent), *(id(child) for child in child_rows)}
+        outside_aliases = {key: [alias for alias in values if id(alias.clause) not in valid_rows]
+                           for key, values in aliases.items()}
+        if any(is_suppressed_mandatory_alias(requirements[i], outside_aliases, language=True) for i in members):
+            continue
+        overlapping_alternatives = {tuple(sorted(group)) for group in alternatives if members.intersection(group)}
+        if operator == "OR" and overlapping_alternatives != {tuple(sorted(members))}:
+            continue  # only source-attested language alternatives count once
+        if operator == "AND" and overlapping_alternatives:
+            continue  # conflicting flat grouping; leave it indeterminate
+        restored.update(members)
+    retained = [row for index, row in enumerate(requirements) if index not in suppressed or index in restored]
+    return retained, len(suppressed - restored)
+
+
+def recover_ranking_language_factor(
+    language_result: dict[str, Any], language_requirements: Any, mandatory_clauses: Any,
+    candidate_context: CandidateFitContext, eligibility_policy: dict[str, Any],
+) -> dict[str, Any]:
+    """Improve the ranking-only projection without changing screening eligibility."""
+    deferred = dict(dict(language_result.get("evaluation") or {}).get("evidence") or {}).get("deferred_language_aliases")
+    if language_result.get("mode") != "ranking_only" or not deferred:
+        return language_result
+    if not isinstance(language_requirements, list) or not all(isinstance(row, dict) for row in language_requirements):
+        return language_result
+    if not isinstance(mandatory_clauses, list) or not all(isinstance(row, dict) for row in mandatory_clauses):
+        return language_result
+    retained, remaining = ranking_language_alias_projection(language_requirements, mandatory_clauses)
+    if remaining >= int(deferred):
+        return language_result
+    factor_policy = dict(dict(eligibility_policy.get("factors") or {}).get("language_fit") or {})
+    if factor_policy.get("mode") != "ranking_only":
+        return language_result
+    evaluation = evaluate_language_fit(retained, candidate_context, factor_policy["normalization"],
+                                       deferred_language_aliases=remaining)
+    evaluation["evidence"]["restored_ranking_language_aliases"] = int(deferred) - remaining
+    return dict(project_factor_evaluation(evaluation, factor_policy, policy_version=str(eligibility_policy["policy_version"])))
 
 
 def evaluate_language_fit(

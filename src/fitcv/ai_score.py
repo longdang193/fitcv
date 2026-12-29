@@ -850,6 +850,7 @@ def build_ranking_input_diagnostics(
     request_record: dict[str, Any] | None = None,
     *,
     retrieval_metadata: dict[str, Any] | None = None,
+    semantic_retrieval_provenance: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Return bounded, persisted diagnostics for the exact scorer handoff."""
     source = ranking_input or {}
@@ -877,6 +878,23 @@ def build_ranking_input_diagnostics(
         else None
     )
     retrieval = dict(retrieval_metadata or {})
+    # Requirement-aware shortlisting carries backend provenance on each job,
+    # not in the legacy vector-retrieval summary consumed by this adapter.
+    provenance = semantic_retrieval_provenance if isinstance(semantic_retrieval_provenance, dict) else {}
+    observed_backend = provenance.get("embedding_backend")
+    if isinstance(observed_backend, dict):
+        retrieval["effective_embedding_backend_metadata"] = {
+            key: observed_backend[key] for key in (
+                "backend_id", "configured_model", "dimension", "model_revision",
+                "preprocessing_version", "contract_fingerprint",
+            ) if key in observed_backend
+        }
+        retrieval["semantic_retrieval_enabled"] = provenance.get("enabled")
+        retrieval["semantic_retrieval_disabled_reason"] = provenance.get("disabled_reason")
+        retrieval["semantic_retrieval_lexical_fallback_channels"] = list(provenance.get("lexical_fallback_channels") or [])
+    assessment_input = retrieval.get("assessment_input")
+    if isinstance(assessment_input, dict) and assessment_input.get("retrieval_strategy"):
+        retrieval.setdefault("retrieval_strategy", assessment_input["retrieval_strategy"])
     backend_metadata = {
         key: retrieval[key]
         for key in (
@@ -892,6 +910,9 @@ def build_ranking_input_diagnostics(
             "model_revision",
             "preprocessing_version",
             "contract_fingerprint",
+            "semantic_retrieval_enabled",
+            "semantic_retrieval_disabled_reason",
+            "semantic_retrieval_lexical_fallback_channels",
         )
         if key in retrieval
     }
@@ -924,6 +945,15 @@ def build_ranking_input_diagnostics(
         selected_ids = [str(item.get("evidence_id") or "") for item in visible_evidence]
         omitted_ids = []
         omitted_count = 0
+    pre_render_omissions = dict(metadata.get("omitted_counts") or {})
+    visible_omissions = dict(pre_render_omissions)
+    if evidence_manifest:
+        visible_omissions["evidence"] = int(pre_render_omissions.get("evidence") or 0) + omitted_count
+    candidate_manifest = dict(((request_record or {}).get("visibility_manifest") or {}).get("candidate") or {})
+    if candidate_manifest:
+        visible_omissions["candidate_skills"] = int(pre_render_omissions.get("candidate_skills") or 0) + int(
+            dict(candidate_manifest.get("omitted_record_counts") or {}).get("skills") or 0
+        )
     return {
         "contract_version": str(metadata.get("version") or RANKING_INPUT_CONTRACT_VERSION),
         "semantic_policy_fingerprint": str(metadata.get("semantic_policy_fingerprint") or ""),
@@ -962,10 +992,14 @@ def build_ranking_input_diagnostics(
                 "embedding_backend_id",
                 "requested_embedding_backend_id",
                 "effective_embedding_backend_metadata",
+                "semantic_retrieval_enabled",
+                "semantic_retrieval_disabled_reason",
+                "semantic_retrieval_lexical_fallback_channels",
             )
             if key in backend_metadata
         },
-        "omitted_counts": dict(metadata.get("omitted_counts") or {}),
+        "omitted_counts": visible_omissions,
+        "pre_render_omitted_counts": pre_render_omissions,
         "mandatory_omissions": dict(metadata.get("mandatory_omissions") or {}),
         "mandatory_core_complete": not any(
             int(value or 0) > 0

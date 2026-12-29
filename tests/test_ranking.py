@@ -763,7 +763,7 @@ def test_authoritative_score_fields_export_ranked_and_outside_cutoff() -> None:
     outside = {**ranked, "job_url":"https://example.com/2", "run_job_id":"r2", "title":"Adjacent role", "ai_score":.69, "baseline_fit":.64, "baseline_rank":2, "final_rank":2, "language_penalty":.05, "required_language_gap_fraction":.5}
     jobs = [ranked, outside]
     artifacts = {"stages":{}}
-    _build_export_results(raw_jobs=jobs, enriched=jobs, deduplicated_jobs=[], pre_filter_rejected=[], candidate_filter_rejected=[], passed_jobs=jobs, raw_shortlist=jobs, shortlist_for_scoring=jobs, ranking_inputs=jobs, ranked=[ranked], cv_analysis_results=[], cv_results=[], cv_generation_debug_records=[], vector_search_top_n=2, run_id="run-rank", stage_transition_artifacts=artifacts, config={"ranking_policy":policy}, completed_boundary="ranking")
+    exported = _build_export_results(raw_jobs=jobs, enriched=jobs, deduplicated_jobs=[], pre_filter_rejected=[], candidate_filter_rejected=[], passed_jobs=jobs, raw_shortlist=jobs, shortlist_for_scoring=jobs, ranking_inputs=jobs, ranked=[ranked], cv_analysis_results=[], cv_results=[], cv_generation_debug_records=[], vector_search_top_n=2, run_id="run-rank", stage_transition_artifacts=artifacts, config={"ranking_policy":policy}, completed_boundary="ranking")
     records = {record["job_url"]:record for stage in artifacts["stages"].values() for record in stage.get("outcome_evidence_records",[])}
     assert records[ranked["job_url"]]["ranking_fit_label"] == "strong"
     assert records[outside["job_url"]]["ranking_fit_label"] == "stretch"
@@ -772,3 +772,17 @@ def test_authoritative_score_fields_export_ranked_and_outside_cutoff() -> None:
     assert records[ranked["job_url"]]["ranking_score"] == .7
     assert records[ranked["job_url"]]["ranking_key_risks"] == ["Required language gap"]
     assert records[ranked["job_url"]]["language_penalty"] == .1
+    exported_scores = {row["job_url"]: row["scores"] for row in exported}
+    assert exported_scores[ranked["job_url"]]["language_penalty"] == .1
+    assert exported_scores[outside["job_url"]]["required_language_gap_fraction"] == .5
+    assert exported_scores[ranked["job_url"]]["ranking_key_risks"] == ["Required language gap"]
+
+
+
+def test_localized_analytics_diagnostic_matches_identical_skill_and_role() -> None:
+    assert compute_must_have_match(["Datenanalyse"], ["data analysis"], required_skill_entities=[
+        {"canonical": "data analysis", "raw_text": "Erste Erfahrung in der Datenanalyse"}]) == 1.0
+    assert compute_must_have_match(["Erste Erfahrung mit Datenanalyse", "Kenntnisse in KPI-Definition und Performance-Messung"],
+                                   ["data analysis"]) == pytest.approx(1/3)
+    assert compute_title_relevance("Praktikant:in für Strategische Projekte & Business Analytics", "Data Analyst",
+                                   job_family="business_analytics") == 1.0

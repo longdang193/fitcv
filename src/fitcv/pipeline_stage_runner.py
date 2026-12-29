@@ -1615,6 +1615,7 @@ def execute_ranking_stage(
                     ranking_input,
                     fingerprint_record.get("request_record"),
                     retrieval_metadata=retrieval_metadata,
+                    semantic_retrieval_provenance=shortlisted_job.get("semantic_retrieval_provenance"),
                 )
                 if identity_key:
                     ranking_input_diagnostics_by_identity[identity_key] = diagnostics

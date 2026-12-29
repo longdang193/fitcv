@@ -2659,3 +2659,30 @@ def test_ranking_prompt_v2_rubric_is_role_sensitive_and_honors_accepted_evidence
     ):
         assert phrase in lowered
     assert "fit_label" not in lowered
+
+
+
+def test_ranking_diagnostics_count_render_omissions_not_only_projection_omissions() -> None:
+    diagnostics = build_ranking_input_diagnostics({
+        "candidate_summary": json.dumps({"skills": ["SQL", "Python"]}),
+        "candidate_evidence": [{"evidence_id": "ev1"}, {"evidence_id": "ev2"}],
+        "contract_metadata": {"omitted_counts": {"candidate_skills": 1, "evidence": 0}},
+    }, {"visibility_manifest": {"candidate": {"model_visible_fields": ["skills"], "omitted_record_counts": {"skills": 1}},
+        "evidence": {"model_visible_count": 1, "visible_indices": [0], "selected_ids": ["ev1"],
+                     "omitted_ids": ["ev2"], "omitted_count": 1}}})
+    assert diagnostics["omitted_counts"] == {"candidate_skills": 2, "evidence": 1}
+    assert diagnostics["pre_render_omitted_counts"] == {"candidate_skills": 1, "evidence": 0}
+    assert diagnostics["candidate_skill_count_in_prompt"] == 1
+    assert diagnostics["omitted_evidence_count"] == 1
+
+
+
+def test_ranking_diagnostics_use_requirement_aware_per_job_observed_backend() -> None:
+    diagnostics = build_ranking_input_diagnostics({}, retrieval_metadata={"assessment_input": {"retrieval_strategy": "hybrid_rrf_v1"}},
+        semantic_retrieval_provenance={"enabled": True, "disabled_reason": None, "lexical_fallback_channels": [],
+            "embedding_backend": {"backend_id": "google_gemini", "configured_model": "gemini-embedding-001",
+                                  "dimension": 768, "unrelated_field": "discard"}})
+    metadata = diagnostics["effective_retrieval_metadata"]
+    assert metadata["retrieval_strategy"] == "hybrid_rrf_v1"
+    assert metadata["semantic_retrieval_enabled"] is True
+    assert metadata["effective_embedding_backend_metadata"] == {"backend_id": "google_gemini", "configured_model": "gemini-embedding-001", "dimension": 768}

@@ -181,7 +181,7 @@ from fitcv.evidence import (
     select_ranking_evidence,
     snapshot_evidence_embedding_cache,
 )
-from fitcv.fit_factors import build_candidate_fit_context
+from fitcv.fit_factors import build_candidate_fit_context, recover_ranking_language_factor
 from fitcv.ingest import load_raw_jobs, parse_jobs_file, prepare_raw_rows
 from fitcv.pipeline_stage_runner import (
     _execute_requirement_aware_shortlist_stage,
@@ -1462,6 +1462,10 @@ def _build_export_results(
                 "scores": {
                     **score_projection,
                     "holistic_ai_fit": score_source.get("holistic_ai_fit"),
+                    "required_language_gap_fraction": score_source.get("required_language_gap_fraction"),
+                    "language_penalty": score_source.get("language_penalty"),
+                    "ranking_score_reasoning": score_source.get("score_reasoning"),
+                    "ranking_key_risks": list(score_source.get("key_risks") or []),
                     "structured_fit": score_source.get("structured_fit"),
                     "normalized_factors": score_source.get("normalized_factors"),
                     "ranking_contract_fingerprint": score_source.get("ranking_contract_fingerprint"),
@@ -4983,6 +4987,7 @@ def build_ranking_features(
     preference_sources = dict(preference_resolution["preference_sources"] or {})
 
     features: list[dict[str, Any]] = []
+    candidate_fit_context = None
     for ai_row in ai_scores:
         position = ai_row.get("_ranking_shortlist_position")
         if type(position) is int:
@@ -5053,6 +5058,20 @@ def build_ranking_features(
         )
         fit_factor_results = dict(ranking_source.get("fit_factor_results") or {})
         language_result = dict(fit_factor_results.get("language_fit") or {})
+        # Screening defers compound aliases to avoid flattening eligibility.
+        # Recover only a verified, homogeneous language group for ranking,
+        # leaving the saved screening decision and hard-gate behavior intact.
+        if (language_result.get("mode") == "ranking_only"
+            and dict(dict(language_result.get("evaluation") or {}).get("evidence") or {}).get("deferred_language_aliases")
+            and isinstance(config.get("eligibility_policy"), dict)):
+            if candidate_fit_context is None:
+                candidate_fit_context = build_candidate_fit_context(profile, valid_work_modes=list(config.get("valid_location_types") or []))
+            recovered = recover_ranking_language_factor(language_result, ranking_source.get("language_requirements"),
+                ranking_source.get("mandatory_clauses"), candidate_fit_context, config["eligibility_policy"])
+            if recovered is not language_result:
+                language_result = recovered
+                fit_factor_results["language_fit"] = recovered
+                ranking_source["fit_factor_results"] = fit_factor_results
         language_evaluation = dict(language_result.get("evaluation") or {})
         language_gap = (dict(language_evaluation.get("evidence") or {}).get("required_language_gap_fraction")
                         if language_result.get("ranking_enabled") is True else None)

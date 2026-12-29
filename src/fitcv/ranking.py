@@ -49,6 +49,7 @@ def _canonical_role_family(value: str | None, config: dict[str, Any] | None = No
     known_aliases = {"ai engineering": "ml_engineering", "ai_engineering": "ml_engineering",
                      "machine learning engineering": "ml_engineering", "machine_learning_engineering": "ml_engineering",
                      "data analytics": "analytics", "data_analytics": "analytics",
+                     "business analytics": "analytics", "business_analytics": "analytics",
                      "business intelligence": "analytics", "business_intelligence": "analytics"}
     return known_aliases.get(canonical, canonical)
 
@@ -87,20 +88,22 @@ def _role_family_neighbors(config: dict[str, Any] | None = None) -> dict[str, fr
 
 # ── feature computation ───────────────────────────────────────────────────────
 
-# Narrow aliases for tools observed in canonical candidate inventories. Broad
+# Narrow aliases for identical skills/terms and tools observed in canonical candidate inventories. Broad
 # suites are deliberately not aliases for an individual application.
 _SKILL_TOOL_ALIASES = {
     "excel": "microsoft excel", "ms excel": "microsoft excel", "microsoft excel": "microsoft excel",
     "powerpoint": "microsoft powerpoint", "ms powerpoint": "microsoft powerpoint", "microsoft powerpoint": "microsoft powerpoint",
     "word": "microsoft word", "ms word": "microsoft word", "microsoft word": "microsoft word",
     "ms office": "microsoft office", "microsoft office": "microsoft office",
+    "datenanalyse": "data analysis", "data analysis": "data analysis",
     "power bi": "microsoft power bi", "microsoft power bi": "microsoft power bi",
     "office 365": "microsoft 365", "microsoft 365": "microsoft 365",
 }
 _SKILL_CLAUSE_PREFIX = re.compile(
     r"^(?:proficiency in|knowledge of|experience (?:with|in|using)|"
     r"(?:strong|good|basic|advanced) (?:knowledge of|skills? in)|"
-    r"(?:sicher\w*|gut\w*)\s+umgang\s+mit|(?:gut\w*|grundlegend\w*)\s+kenntnisse\s+in)\s+",
+    r"(?:sicher\w*|gut\w*)\s+umgang\s+mit|(?:(?:erste|praktische)\s+)?erfahrung\s+(?:mit|in(?:\s+der)?)|"
+    r"(?:(?:gut\w*|grundlegend\w*)\s+)?kenntnisse\s+in)\s+",
     re.I,
 )
 _SKILL_CONJUNCTION = re.compile(r"\s*(?:,|\band\b|\bund\b|\bparticularly\b|\bespecially\b|\binsbesondere\b)\s*", re.I)

@@ -460,3 +460,98 @@ def test_localized_language_qualitative_and_grouped_alternatives() -> None:
     assert inferred["status"] == "unknown"
     generic = evaluate_language_fit([req("Additional foreign language", "Additional foreign language required")], context, rules)
     assert generic["status"] == "unknown"
+
+
+
+def _compound_ranking_languages(operator: str = "AND") -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+    quote = f"Fluency in German {operator.lower()} English"
+    requirements = [
+        {"language": language, "expected_level": "unspecified", "requirement_type": "required",
+         "extraction_status": "complete", "evidence": [{"source_field": "description", "text": quote}]}
+        for language in ("German", "English")
+    ]
+    parent = {"occurrence_id": "parent", "value": quote, "required": True, "source_grounding": "verified",
+              "compound_operator": operator, "child_occurrence_ids": ["lang-de", "lang-en"],
+              "source_spans": [{"source_field": "description", "text": quote}]}
+    children = [{"occurrence_id": identifier, "value": f"Fluency in {language}", "required": True,
+                 "source_grounding": "verified", "compound_child": True,
+                 "source_spans": [{"source_field": "description", "text": language}]}
+                for language, identifier in (("German", "lang-de"), ("English", "lang-en"))]
+    return requirements, [parent, *children]
+
+
+@pytest.mark.parametrize(("operator", "expected_gap", "required_count"), [("AND", .5, 2), ("OR", 0., 1)])
+def test_ranking_only_recovers_verified_language_compound(operator, expected_gap, required_count) -> None:
+    from fitcv.fit_factors import recover_ranking_language_factor
+
+    requirements, clauses = _compound_ranking_languages(operator)
+    candidate_context = build_candidate_fit_context({"languages": [{"name": "German", "level": "B1"},
+                                                                   {"name": "English", "level": "C1"}]}, valid_work_modes=[])
+    normalization = ELIGIBILITY_POLICY["factors"]["language_fit"]["normalization"]
+    screened = evaluate_language_fit([], candidate_context, normalization, deferred_language_aliases=2)
+    before = dict(project_factor_evaluation(screened, ELIGIBILITY_POLICY["factors"]["language_fit"], policy_version="eligibility-v1"))
+    recovered = recover_ranking_language_factor(before, requirements, clauses, candidate_context, ELIGIBILITY_POLICY)
+    assert screened["status"] == "unknown" and screened["evidence"]["requirements"] == []
+    assert recovered["eligibility_decision"] == "retain"  # never a hard gate
+    evidence = recovered["evaluation"]["evidence"]
+    assert evidence["required_language_gap_fraction"] == expected_gap
+    assert evidence["required_group_count"] == required_count
+    assert evidence["restored_ranking_language_aliases"] == 2
+    assert before["evaluation"]["evidence"]["deferred_language_aliases"] == 2
+
+
+@pytest.mark.parametrize("mutation", ["mixed", "unverified", "overlap", "incomplete", "ambiguous_or"])
+def test_ranking_language_projection_keeps_ambiguous_groups_deferred(mutation) -> None:
+    from fitcv.fit_factors import ranking_language_alias_projection
+
+    requirements, clauses = _compound_ranking_languages("OR" if mutation == "ambiguous_or" else "AND")
+    if mutation == "mixed":
+        clauses[0]["child_occurrence_ids"].append("degree")
+        clauses.append({"occurrence_id": "degree", "required": True, "source_grounding": "verified", "value": "degree in IT", "compound_child": True})
+    elif mutation == "unverified":
+        clauses[1]["source_grounding"] = "unverified"
+    elif mutation == "overlap":
+        clauses.append({**clauses[0], "occurrence_id": "other-parent", "source_grounding": "unverified"})
+    elif mutation == "incomplete":
+        requirements[1]["extraction_status"] = "partial"
+    elif mutation == "ambiguous_or":
+        clauses[0]["compound_operator"] = "AND"  # source text explicitly OR
+    retained, deferred = ranking_language_alias_projection(requirements, clauses)
+    assert not retained and deferred == 2
+
+
+def test_deferred_language_recovery_does_not_change_gate_required_mode() -> None:
+    from fitcv.fit_factors import recover_ranking_language_factor
+    requirements, clauses = _compound_ranking_languages()
+    context = build_candidate_fit_context({"languages": [{"name": "German", "level": "B1"}]}, valid_work_modes=[])
+    before = {"mode": "gate_required", "evaluation": {"evidence": {"deferred_language_aliases": 2}}}
+    assert recover_ranking_language_factor(before, requirements, clauses, context, ELIGIBILITY_POLICY) is before
+
+
+
+def test_ranking_feature_entrypoint_penalizes_verified_deferred_and_without_rejecting() -> None:
+    import yaml
+    from pathlib import Path
+    from fitcv.pipeline import build_ranking_features
+    from fitcv.ranking_contract import build_ranking_contract_context
+
+    requirements, clauses = _compound_ranking_languages("AND")
+    profile = {"languages": [{"name": "German", "level": "B1"}, {"name": "English", "level": "C1"}]}
+    context = build_candidate_fit_context(profile, valid_work_modes=[])
+    normalization = ELIGIBILITY_POLICY["factors"]["language_fit"]["normalization"]
+    screened = evaluate_language_fit([], context, normalization, deferred_language_aliases=2)
+    screened_result = dict(project_factor_evaluation(screened, ELIGIBILITY_POLICY["factors"]["language_fit"], policy_version="eligibility-v1"))
+    policy = yaml.safe_load((Path(__file__).resolve().parents[1] / "config/policy/ranking.yaml").read_text(encoding="utf-8"))["ranking_policy"]
+    config = {"eligibility_policy": ELIGIBILITY_POLICY, "ranking_policy": policy,
+              "ranking_contract": build_ranking_contract_context(policy, eligibility_policy=ELIGIBILITY_POLICY,
+                                eligibility_policy_fingerprint="fixture"), "valid_location_types": []}
+    shortlisted = {"title": "Product Intern", "job_url": "https://example.test/avelios", "run_job_id": "row-1",
+                   "raw_job_fingerprint": "fixture", "language_requirements": requirements, "mandatory_clauses": clauses,
+                   "eligibility_decision": "retain", "fit_factor_results": {"language_fit": screened_result}}
+    result = build_ranking_features([shortlisted], [{"run_job_id": "row-1", "ai_score": .62, "score_status": "valid"}], profile, config)[0]
+    assert result["ai_score"] == .62
+    assert result["baseline_fit"] == pytest.approx(.57)
+    assert result["language_penalty"] == .05
+    assert result["required_language_gap_fraction"] == .5
+    assert result["eligibility_decision"] == "retain"
+    assert shortlisted["fit_factor_results"]["language_fit"]["diagnostic_code"] == "language_clause_assessment_deferred"

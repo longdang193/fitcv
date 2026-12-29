@@ -141,9 +141,15 @@ def test_ranking_stage_persists_handoff_without_promoting_shortlist() -> None:
         extract_job_url=lambda current: current["job_url"],
         ai_score_model_resolver=lambda config: "model",
         effective_preferences_resolver=lambda profile, config: {},
+        llm_runtime_observations=[{"evidence": {"status": "succeeded", "provenance": {"model": "actual-runtime-model"}}}],
         ranking_admission_manifest=admission_manifest,
     )
 
+    summary = block["decision_summary"]
+    assert summary["ai_score_model"] == "actual-runtime-model"
+    assert summary["configured_ai_score_model"] == "model"
+    assert summary["observed_ai_score_models"] == ["actual-runtime-model"]
+    assert summary["ai_score_model_source"] == "observed_runtime"
     assert block["ranking_cv_handoff"]["schema_version"] == RANKING_CV_HANDOFF_VERSION
     assert block["ranking_cv_handoff"]["status"] == "complete"
     assert block["ranking_cv_handoff"]["items"][0]["evidence_ids"] == ["ev-1", "ev-2"]

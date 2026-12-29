@@ -630,6 +630,15 @@ def build_ranking_stage_block(
 ) -> dict[str, Any]:
     if not ranking_reached:
         return stage_block_not_reached_builder("ranking")
+    # Runtime observations are the authoritative model actually used. The
+    # configuration resolver is a fallback for a run with no observed calls.
+    configured_model = ai_score_model_resolver(config)
+    observed_models = sorted({
+        str(item.get("evidence", {}).get("provenance", {}).get("model") or "")
+        for item in (llm_runtime_observations or [])
+        if item.get("evidence", {}).get("status") == "succeeded"
+        and item.get("evidence", {}).get("provenance", {}).get("model")
+    })
     scorer_input_diagnostics = {
         str(identity): dict(diagnostics)
         for identity, diagnostics in (ranking_input_diagnostics_by_identity or {}).items()
@@ -817,7 +826,10 @@ def build_ranking_stage_block(
             "ranking_prompt_replacement_char_count": ranking_prompt_provenance[
                 "prompt_replacement_char_count"
             ],
-            "ai_score_model": ai_score_model_resolver(config),
+            "ai_score_model": observed_models[0] if len(observed_models) == 1 else None if observed_models else configured_model,
+            "configured_ai_score_model": configured_model,
+            "observed_ai_score_models": observed_models,
+            "ai_score_model_source": "observed_runtime" if observed_models else "configured_fallback",
             "ranking_policy": ranking_policy,
             "ranking_contract_fingerprint": ranking_contract.get("ranking_contract_fingerprint"),
             "ranking_order_version": ranking_order_version,
