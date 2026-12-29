@@ -53,6 +53,7 @@ from fitcv.pipeline_stages.common import extract_job_url, job_identity_keys, pri
 from fitcv.embeddings import embed_shadow_evaluation_pool
 from fitcv.embeddings import build_embedding_contract_fingerprint, get_embedding_backend
 from fitcv.shortlist_progress import ShortlistProgress
+from fitcv.shortlist_structural_proof import StructuralSkillProof
 from fitcv.rule_filter import (
     SHORTLIST_ELIGIBILITY_POLICY_VERSION,
     resolve_global_prefilter_settings,
@@ -230,13 +231,13 @@ def _stage5_evidence_payload(
         dict(state)
         for state in states
         if isinstance(state, Mapping)
-        and state.get("category") != "ranking_only_language"
+        and state.get("category") not in {"ranking_only_language", "job_condition"}
         and (str(state.get("state") or "") == "E" or state.get("contradiction") or state.get("qualifier_failure"))
     ]
     unknowns = [
         dict(state)
         for state in states
-        if isinstance(state, Mapping) and state.get("category") != "ranking_only_language"
+        if isinstance(state, Mapping) and state.get("category") not in {"ranking_only_language", "job_condition"}
         and str(state.get("state") or "") == "U"
     ]
     projected_coverage = dict(coverage)
@@ -253,7 +254,7 @@ def _shortlist_assessment_policy(config: Mapping[str, Any]) -> tuple[dict[str, A
     else:
         policy_fingerprint = compile_semantic_policy(settings)["policy_fingerprint"]
     return {
-        "assessment_version": "per_evidence_v17",
+        "assessment_version": "per_evidence_v18",
         "strategy": resolve_retrieval_strategy(settings),
         "top_k": 3,
         "experience_evidence_mode": resolve_experience_evidence_mode(settings),
@@ -648,7 +649,7 @@ def _execute_requirement_aware_shortlist_stage(
         r"(?:immatrikuliert|eingeschrieben)(?: sein)?|"
         rf"(?:aktuelle )?immatrikulation an einer {university}(?: oder {university})?|"
         rf"immatrikuliert an einer {university}|"
-        r"laufendes studium|"
+        r"laufendes studium|currently studying|currently pursuing a degree|"
         r"(?:du befindest dich )?im studium, (?:egal welcher fachrichtung|fachrichtung beliebig)|"
         r"sind sie im moment immatrikuliert\?)",
         re.IGNORECASE,
@@ -662,13 +663,15 @@ def _execute_requirement_aware_shortlist_stage(
 
     def enrollment_span_is_unqualified(
         span: Mapping[str, Any], source: str, independent_clauses: list[Mapping[str, Any]],
+        *, partial_current_study: bool = False,
     ) -> bool:
         start, end = span.get("start"), span.get("end")
         if (span.get("source_field") != "description"
             or type(start) is not int or type(end) is not int
             or not 0 <= start < end <= len(source)
             or source[start:end] != span.get("text")
-            or not simple_enrollment_statement(span.get("text"))):
+            or not (simple_enrollment_statement(span.get("text")) or (partial_current_study
+                and str(span.get("text")).strip().casefold() in {"du bist eingeschrieben", "eingeschrieben"}))):
             return False
         # A verified literal fragment is not necessarily the complete clause.
         # Reject immediate additional scope (discipline, minimum future study,
@@ -739,6 +742,10 @@ def _execute_requirement_aware_shortlist_stage(
         if continuation and not separate_heading and (not tail.strip(".!?") or not tail.startswith((".", "!", "?"))):
             tail = " ".join(part for part in (tail.strip(".!?"), next_line) if part)
         tail = re.sub(r"^\((?:m/w/d|w/m/d|d/m/w|alle geschlechter)\)\s*", "", tail)
+        if partial_current_study:
+            # The exact positive enrollment fragment and the adjacent study
+            # conjunct attest current student status, not the named discipline.
+            return bool(re.match(r"^und studierst (?!nicht\b|kein\w*\b)\S", tail))
         if not tail or tail.startswith((".", "!", "?")):
             return not bool(re.match(r"^\.?\s*(?:is not required|not necessary|nicht erforderlich)\b", tail))
         if re.search(r"\b(?:but must|aber muss|zwingend erforderlich)\b", tail):
@@ -770,10 +777,23 @@ def _execute_requirement_aware_shortlist_stage(
         )
         extra_scope = re.compile(
             r"\b(?:and|und|but|aber|with|mit|for|fuer|für|must|muss|müssen|minimum|mindestens|"
-            r"semester\w*|remaining|noch|required|erforderlich|verpflichtend|full[- ]time|vollzeit)\b",
+            r"semester\w*|remaining|noch|required|erforderlich|verpflichtend|full[- ]time|vollzeit|"
+            r"enrol\w*|immatrikuliert|eingeschrieben|remain\w*|bleiben|through|until|bis|during|next|n\u00e4chst\w*|"
+            r"available|availability|verf\u00fcgbar|weiterhin|w\u00e4hrend|graduat\w*|matriculat\w*|"
+            r"abschluss|studienabschluss|before|after|expected|permit|visa|status|ongoing)\b",
         )
         if preference:
             return not bool(extra_scope.search(preference[1]))
+        # A comma-delimited list of preferred fields remains optional; no
+        # additional mandatory, temporal, or professional scope may follow.
+        preferred_fields = re.fullmatch(r",\s*(?:idealerweise|ideally)\s+in\s+([^;.!?()\d]+)", suffix)
+        if preferred_fields:
+            fields = re.split(r"\s*,\s*|\s+(?:or|oder)\s+", preferred_fields[1])
+            return not bool(extra_scope.search(preferred_fields[1])) and all(
+                re.fullmatch(r"[^\W\d_]+(?:[ /-][^\W\d_]+){0,7}",
+                             field.strip().removesuffix("-") if index + 1 < len(fields) else field.strip())
+                for index, field in enumerate(fields)
+            )
         optional_conjunct = re.fullmatch(
             r",\s*and ([^,;.!?()\d]{1,80}) is (?:an advantage|preferred|optional)", suffix,
         )
@@ -792,10 +812,11 @@ def _execute_requirement_aware_shortlist_stage(
         rows = []
         for occurrence in build_requirement_occurrences(job):
             c = clauses.get(occurrence.occurrence_id)
+            partial_current_study = occurrence.source_wording.strip().rstrip(".").casefold() in {"eingeschrieben sein", "eingeschrieben"}
             if (not c or c.get("clause_type") != "education" or c.get("source_grounding") != "verified"
                 or occurrence.category != "required" or not occurrence.required or occurrence.qualifiers
                 or occurrence.child_occurrence_ids or occurrence.occurrence_id in children
-                or c.get("compound_child") or not simple_enrollment_statement(occurrence.source_wording)
+                or c.get("compound_child") or not (simple_enrollment_statement(occurrence.source_wording) or partial_current_study)
                 or (allowed_occurrence_ids is not None and occurrence.occurrence_id not in allowed_occurrence_ids)):
                 continue
             spans = c.get("source_spans") or []
@@ -809,13 +830,14 @@ def _execute_requirement_aware_shortlist_stage(
                 and not other.get("compound_child")
             ]
             if not isinstance(source_text, str) or not spans or not all(
-                isinstance(s, Mapping) and enrollment_span_is_unqualified(s, source_text, independent_clauses)
+                isinstance(s, Mapping) and enrollment_span_is_unqualified(s, source_text, independent_clauses, partial_current_study=partial_current_study)
                 for s in spans
             ):
                 continue
             for item in active_evidence:
                 rows.append({"occurrence_id": occurrence.occurrence_id, "requirement_id": occurrence.occurrence_id,
-                    "support_status": "supported", "qualifier_status": "verified", "evidence_id": item["evidence_id"],
+                    "support_status": "partial" if partial_current_study else "supported",
+                    "qualifier_status": "unverified" if partial_current_study else "verified", "evidence_id": item["evidence_id"],
                     "reviewed": True, "provenance_grade": 2, "evidence_role": "education_enrollment",
                     "content_hash": item["content_hash"], "projection_version": item["projection_version"]})
         return rows
@@ -835,6 +857,11 @@ def _execute_requirement_aware_shortlist_stage(
             items, allowed_occurrence_ids=allowed_occurrence_ids, scoped_descriptors=scoped_skill_descriptors(job)
         )
         rows.extend(enrollment_assessment_rows(job, allowed_occurrence_ids))
+        rows.extend(assessment_rows(structural_proof.candidates(
+            job, skip_ids={row["occurrence_id"] for row in rows
+                           if row.get("support_status") in {"supported", "partial"} or row.get("contradiction")},
+            allowed_ids=allowed_occurrence_ids,
+        ), allowed_occurrence_ids=allowed_occurrence_ids))
         # Assess optional skills separately from the required-skill retrieval
         # channels, so preference evidence never becomes mandatory support.
         identity = str(job.get("canonical_job_identity") or job.get("job_url") or job.get("source_job_id") or "").strip()
@@ -909,6 +936,7 @@ def _execute_requirement_aware_shortlist_stage(
 
     evidence_by_job: dict[str, list[dict[str, Any]]] = {}
     evidence_projection = build_evidence_projection(profile)
+    structural_proof = StructuralSkillProof(evidence_projection.get("items") or [], config)
     assessment_policy = _shortlist_assessment_policy(config)
     _, support_policy = assessment_policy
     assessment_failures = 0

@@ -812,6 +812,46 @@ def build_requirement_occurrences(
         )
     }
 
+    # A legacy unnumbered mandatory row may be the exact same source
+    # sentence as a typed skill, omitting only an affirmative subject/punctuation.
+    # Keep distinct typed occurrences and independently scoped qualifiers.
+    source = job.get("description_cleaned") or job.get("description")
+    def located_skill_quote(row):
+        spans = _source_spans(row)
+        if len(spans) != 1 or not isinstance(source, str):
+            return None
+        span = spans[0]
+        offsets = _span_offsets(span)
+        if (span.get("source_field") != "description" or offsets is None
+                or source[offsets[0]:offsets[1]] != span.get("text")):
+            return None
+        wording = re.sub(r"^(?:du bist|you are) ", "", mandatory_clause_alias_key(span["text"]))
+        return offsets, wording
+
+    def same_skill_wording(row, quote):
+        def strip_prefix(wording):
+            return re.sub(r"^(?:sicherer umgang mit|sicher in) ", "proficiency: ", wording)
+        return bool(quote and strip_prefix(mandatory_clause_alias_key(row)) == strip_prefix(quote[1]))
+
+    typed_skill_quotes = [located_skill_quote(row) for row in clauses
+                         if row.get("clause_type") in {"required_skill", "technical"}
+                         and row.get("occurrence_id") and row.get("occurrence_id") not in linked_structural_ids
+                         and row.get("required") is True and row.get("source_grounding") == "verified"
+                         and not (row.get("qualifiers") or row.get("compound_operator") or row.get("compound_child") or row.get("child_occurrence_ids"))
+                         and same_skill_wording(row, located_skill_quote(row))]
+
+    def legacy_skill_alias(row):
+        if (row.get("clause_type") not in {"mandatory", "qualification"} or row.get("occurrence_id")
+                or row.get("required") is not True or row.get("source_grounding") != "verified"
+                or row.get("qualifiers") or row.get("compound_operator") or row.get("compound_child") or row.get("child_occurrence_ids")):
+            return False
+        quote = located_skill_quote(row)
+        if quote is None or quote[1] != mandatory_clause_alias_key(row):
+            return False
+        matches = [w for w in typed_skill_quotes if w and w[1] == quote[1]
+                   and w[0][0] <= quote[0][0] < quote[0][1] <= w[0][1]]
+        return len(matches) == 1
+
     def add_values(values: Any, category: str, default_source: str) -> None:
         if not isinstance(values, list):
             return
@@ -819,6 +859,7 @@ def build_requirement_occurrences(
             if default_source == "mandatory_clause":
                 if isinstance(value, Mapping) and (
                     value.get("source_grounding") == "unverified" or value.get("required") is False
+                    or legacy_skill_alias(value)
                 ):
                     continue
             elif (default_source in {"education", "qualification", "certification"}
