@@ -11,7 +11,7 @@ from fitcv.contracts import job_language_requirements
 from fitcv.fit_factors import _verified_expected_language_level
 from fitcv.source_clause_context import optional_source_heading, source_clause_context, strip_source_bullet
 from fitcv.language_requirements import (
-    _mentioned_languages,
+    mentioned_language_names,
     attested_cefr_range_levels,
     canonical_language_name,
     language_only_requirement_wording,
@@ -85,7 +85,7 @@ def _language_scope_wording(text: str, language: str, *, modality: str, allow_co
 
 
 def _other_language_member(text: str, language: str, *, modality: str) -> bool:
-    names = _mentioned_languages(text)
+    names = mentioned_language_names(text)
     return (len(names) == 1 and canonical_language_name(language).casefold() not in names
             and not _NEGATION.search(text)
             and all(_language_scope_wording(text, name, modality=modality) for name in names))
@@ -292,7 +292,7 @@ def project_ranking_language_scope(job: Mapping[str, Any], states: Sequence[dict
                     and not clause.get("compound_child") and quotes
                     # A shared witness can be delegated only in full. An
                     # extractor may not silently lose a named peer language.
-                    and _mentioned_languages(wording) == set().union(*(_mentioned_languages(q) for q in quotes))):
+                    and mentioned_language_names(wording) == set().union(*(mentioned_language_names(q) for q in quotes))):
                     candidates = [
                         (key, detail) for key, detail in links
                         if key[1] == modality and _same_language_witnesses(key[4], quotes, source)
@@ -300,7 +300,7 @@ def project_ranking_language_scope(job: Mapping[str, Any], states: Sequence[dict
                         and all(_language_scope_wording(quote, key[0], modality=modality, allow_coordinated=True) for quote in quotes)
                         and _qualifiers_match(qualifiers, key, wording)
                     ]
-        names = _mentioned_languages(wording)
+        names = mentioned_language_names(wording)
         if len(names) > 1:
             # Delegate a shared, entirely language-only source clause only
             # when all named languages have matching frozen factor witnesses.
