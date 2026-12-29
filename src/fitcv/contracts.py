@@ -363,9 +363,9 @@ def build_stage_6_to_7_handoff(
     created_at: str | None = None,
 ) -> dict[str, Any]:
     """Build the smallest lossless Stage 6 handoff without recomputing admission."""
-    stage5_evidence = row.get("stage5_evidence") or row.get("evidence") or []
-    qualifiers = row.get("qualifiers") or row.get("requirement_qualifiers") or []
-    gaps = row.get("gaps") or row.get("requirement_gaps") or []
+    stage5_evidence = row.get("stage5_evidence", row.get("evidence")) or []
+    qualifiers = row.get("qualifiers", row.get("requirement_qualifiers")) or []
+    gaps = row.get("gaps", row.get("requirement_gaps")) or []
     confirmed_gaps = row.get("confirmed_gaps") or gaps
     confirmed_unknowns = row.get("confirmed_unknowns") or row.get("unknowns") or []
     clause_coverage = row.get("clause_coverage") or row.get("coverage") or row.get("coverage_summary") or {}

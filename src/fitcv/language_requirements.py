@@ -353,3 +353,43 @@ def is_language_skill_fragment(value: str, language_requirements: Sequence[Mappi
         ):
             return True
     return False
+
+
+# Only remove known language/proficiency grammar. Residual content words
+# (e.g. Python, localization, customer support) are deliberately not accepted.
+_LANGUAGE_SCOPE_WORDS = frozenset("""
+    a an the you your have has possess demonstrate command of in on at as
+    with and und sowie also speak speaking written spoken oral writing reading
+    read write fluency language languages skills skill knowledge ability
+    required requirement mandatory proficiency level minimum least
+    du deine deinen deiner dein dich sie ihre ihren ihrer ihr
+    sprichst sprechen beherrschst beherrschen verfügst verfügen über
+    kenntnisse kenntnissen sprachkenntnisse sprachkenntnissen
+    gute sehr auf niveau mindestens erforderlich vorausgesetzt
+    wort schrift mündlich schriftlich und sowie in mit
+""".split())
+
+
+def language_only_requirement_wording(text: str, language: str, *, allow_coordinated: bool = False) -> bool:
+    """Identify unambiguous single-language proficiency wording, not mixed skills."""
+    if not language_mentioned(text, language) or (not allow_coordinated and multiple_languages_mentioned(text)):
+        return False
+    # A directly attached CEFR range may itself use "or", "to", or
+    # "oder"; remove only that attested range before inspecting other scope.
+    names = _mentioned_languages(text) | {language} if allow_coordinated else {language}
+    range_spans = {span for name in names if attested_cefr_range_levels(text, name)
+                   for span in _direct_cefr_spans(text, name)
+                   if re.fullmatch(_CEFR_RANGE, text[slice(*span)], re.I)}
+    remainder = text
+    for a, b in sorted(range_spans, reverse=True):
+        remainder = remainder[:a] + " " * (b - a) + remainder[b:]
+    # Keep other alternatives and explicit exclusions outside this adapter.
+    if re.search(r"\b(?:or|oder|not|no|without|kein\w*|nicht|ohne)\b", remainder, re.I):
+        return False
+    for name in names:
+        remainder = re.sub(_language_expression(name), " ", remainder, flags=re.I)
+    for _, pattern in _QUALITATIVE_PATTERNS:
+        remainder = re.sub(pattern, " ", remainder, flags=re.I)
+    remainder = re.sub(_CEFR_TOKEN, " ", remainder, flags=re.I)
+    words = set(re.findall(r"[^\W_]+", remainder.casefold()))
+    return words <= (_LANGUAGE_SCOPE_WORDS | {"hast", "hat", "verf\u00fcgen", "verf\u00fcgst", "zudem", "full", "working"} if allow_coordinated else _LANGUAGE_SCOPE_WORDS)

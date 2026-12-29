@@ -16,6 +16,12 @@ from fitcv.contracts import (
     validate_coverage_fingerprints,
 )
 
+from fitcv.shortlist_non_core import (
+    project_ranking_language_scope,
+    ranking_language_scope_summary,
+)
+
+
 COVERAGE_STATES = frozenset({"S", "P", "E", "U"})
 ADMISSION_CAPACITY = 50
 DEFAULT_MAX_ASSESSMENT_ATTEMPTS = 2
@@ -1330,6 +1336,7 @@ def build_coverage_summary(results: Iterable[Mapping[str, Any]]) -> dict[str, An
     compound_diagnostics = [row for row in rows if row.get("compound_child")]
     categories = {category: _category_summary(rows, category) for category in ("required", "duties", "preferred")}
     active_core = [categories[category] for category in ("required", "duties") if categories[category]["active"]]
+    ranking_language = ranking_language_scope_summary(top_level_rows)
     active_results = [
         result
         for result in top_level_rows
@@ -1380,6 +1387,7 @@ def build_coverage_summary(results: Iterable[Mapping[str, Any]]) -> dict[str, An
         "total": total,
         "states": top_level_rows,
         "compound_diagnostics": compound_diagnostics,
+        **({"ranking_only_language": ranking_language} if ranking_language else {}),
     }
 
 
@@ -2100,7 +2108,7 @@ def _apply_bounded_reassessment_to_row(
                 structural_failure=is_structural,
                 unsupported_assessor=is_unsupported,
             )
-            current["coverage"] = build_coverage_summary(assessments)
+            current["coverage"] = build_coverage_summary(project_ranking_language_scope(current, assessments))
             current["reassessment_attempts"] = attempts
             if is_structural or is_unsupported:
                 break
@@ -2127,7 +2135,7 @@ def _apply_bounded_reassessment_to_row(
                 max_attempts=bounded_max,
                 attempts_used=attempts,
             )
-            current["coverage"] = build_coverage_summary(assessments)
+            current["coverage"] = build_coverage_summary(project_ranking_language_scope(current, assessments))
             current["_reassessed_evidence"] = merged_evidence
         current["reassessment_attempts"] = attempts
         new_cov = current.get("coverage") or {}
@@ -2253,8 +2261,10 @@ def select_requirement_aware_jobs(
             "canonical_job_identity": row.get("canonical_job_identity") or row.get("job_url"),
             "states": [
                 {
-                    key: state.get(key)
-                    for key in ("occurrence_id", "state", "contradiction", "qualifier_failure", "evidence_ids", "provenance")
+                    **{key: state.get(key)
+                       for key in ("occurrence_id", "state", "contradiction", "qualifier_failure", "evidence_ids", "provenance")},
+                    **({"ranking_language_factor": state["ranking_language_factor"]}
+                       if state.get("ranking_language_factor") else {}),
                 }
                 for state in (row.get("coverage") or {}).get("states", [])
             ],
@@ -2354,6 +2364,9 @@ def shortlist_assessment_job_inputs(job: Mapping[str, Any], identity: str) -> di
         "job_context": {
             "title": job.get("title") or job.get("job_title") or "",
             **{field: job[field] for field in fields if job.get(field)},
+            **({"ranking_language_factor": job["fit_factor_results"]["language_fit"]}
+               if isinstance(job.get("fit_factor_results"), Mapping)
+               and isinstance(job["fit_factor_results"].get("language_fit"), Mapping) else {}),
         },
     }
 
@@ -2656,7 +2669,7 @@ def build_requirement_aware_rows(
                     attempts_used=attempts,
                     unsupported_occurrence_ids=unsupported_ids,
                 )
-        coverage = build_coverage_summary(assessments)
+        coverage = build_coverage_summary(project_ranking_language_scope(working_job, assessments))
         if attempts >= bounded_max and coverage.get("retry_eligible"):
             coverage = _exhaust_retry_budget(coverage)
         coverage_fingerprints = working_job.get("coverage_fingerprints")
