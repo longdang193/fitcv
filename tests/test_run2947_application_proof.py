@@ -159,7 +159,7 @@ def test_initial_experience_requires_all_named_skills_with_literal_practical_evi
         {"evidence_id": "p", "content_hash": "1", "source_section": "projects", "source_refs": REFS,
          "skills": ["python"], "text": "Built an integration using Python."},
         {"evidence_id": "l", "content_hash": "2", "source_section": "projects", "source_refs": REFS,
-         "skills": ["large language models"], "text": "LLM runtime: OpenAI."},
+         "skills": ["large language models"], "text": "Built an integration using LLMs."},
     ]
     monkeypatch.setattr("fitcv.evidence.project_candidate_evidence", lambda _: evidence)
     source = "Qualifications:\n" + SKILL
@@ -197,6 +197,7 @@ def test_positive_proof_never_overrides_objective_hold_or_stretch():
 
 @pytest.mark.parametrize("suffix", [
     "sein ist nicht erforderlich", "ist von Vorteil", "aber ab sofort auch Vollzeit verfügbar",
+    "bleiben bis zum 31.12.2028", "auch im naechsten Jahr",
 ])
 def test_german_soft_wrap_continuation_does_not_clear_enrollment(suffix):
     quote = EDU[:-1]
@@ -212,3 +213,91 @@ def test_language_proof_does_not_borrow_cefr_from_other_occurrence():
     row["evidence"].append({"source_field": "description", "text": "English at least B2"})
     job = {"description_cleaned": "Requirements:\n" + quote + "\nEnglish at least B2", "language_requirements": [row]}
     assert assess(job, [note])["application_requirements"] == [note]
+
+
+@pytest.mark.parametrize("suffix", [
+    "plus a recognized B2 certificate",
+    "plus C2 written English",
+    "combined with a C2 speaking certificate",
+    "spoken and written at C2 level",
+    "only if independently certified",
+    "verified by IELTS minimum 7.5",
+    "would be nice", "- plus a recognized B2 certificate", "- only if independently certified",
+])
+def test_language_proof_rejects_unterminated_clause_soft_wrap(suffix):
+    quote = "English at least B2"
+    source = "Requirements:\n" + quote + "\n" + suffix
+    job = {"description_cleaned": source, "language_requirements": [lang("English", quote, "b2")]}
+    note = "English is recorded as C1. Source requirement: " + quote
+    assert assess(job, [note])["application_requirements"] == [note]
+
+
+@pytest.mark.parametrize("next_line", ["- Initial experience with SQL", "Basic knowledge of APIs is an advantage"])
+def test_explicit_member_can_precede_independent_next_requirement(next_line):
+    quote = "English at least B2"
+    job = {"description_cleaned": "Requirements:\n- " + quote + "\n" + next_line,
+           "language_requirements": [lang("English", quote, "b2")]}
+    assert assess(job, ["English is recorded as C1. Source requirement: " + quote])["application_requirements"] == []
+
+
+@pytest.mark.parametrize(("texts", "met"), [
+    (["A future implementation could use Python.", "The design proposes using large language models in the next phase."], False),
+    (["Built a prototype that could use Python.", "Developed a solution; the next phase would use large language models."], False),
+    (["Built a data tool with Python.", "Implemented a prototype using large language models."], True),
+])
+def test_initial_experience_uses_affirmative_real_project_evidence(texts, met):
+    from fitcv.evidence import project_candidate_evidence
+
+    refs = [{"document_id": "doc"}]
+    profile = {
+        "schema_version": "candidate-profile.v2", "name": "Example Candidate",
+        "source_documents": [{"id": "doc", "origin": "uploaded", "sha256": "a" * 64}],
+        "projects": [{"id": "proj", "name": "Example Project", "source_refs": refs,
+                      "evidence": [{"id": key, "kind": "academic_project", "text": text, "source_refs": refs}
+                                   for key, text in zip(["ev-python", "ev-llm"], texts, strict=True)]}],
+        "skills": [{"id": "s1", "name": "Python", "support_status": "supported", "origin": "user",
+                    "confidence": 1.0, "evidence_refs": ["ev-python"]},
+                   {"id": "s2", "name": "Large Language Models", "support_status": "supported", "origin": "user",
+                    "confidence": 1.0, "evidence_refs": ["ev-llm"]}],
+        "experiences": [], "education": [], "achievements": [], "certifications": [],
+        "volunteering": [], "languages": [], "role_families": [], "domain_tags": [], "responsibility_themes": [],
+    }
+    projected = project_candidate_evidence(profile)
+    assert {item["evidence_id"] for item in projected} >= {"ev-python", "ev-llm"}
+    source = "Qualifications:\n" + SKILL
+    job = {"description_cleaned": source, "mandatory_clauses": [root(source, SKILL, "required_skill", compound_operator="AND")]}
+    result = assess(job, [SKILL_NOTE], profile)
+    assert bool(result["application_informational_warnings"]) is met
+    assert bool(result["application_requirements"]) is not met
+
+
+@pytest.mark.parametrize("applied", [True, False])
+def test_project_stack_needs_a_realized_source_backed_project(applied):
+    from fitcv.evidence import project_candidate_evidence
+
+    refs = [{"document_id": "doc"}]
+    texts = [
+        "Backend API: Python, FastAPI", "LLM runtime: OpenAI",
+        "Built an AI application with a retrieval layer." if applied else "A future application could be built.",
+    ]
+    ids = ["project_technology_proj_python", "project_technology_proj_llm", "ev-application"]
+    profile = {
+        "schema_version": "candidate-profile.v2", "name": "Example Candidate",
+        "source_documents": [{"id": "doc", "origin": "uploaded", "sha256": "a" * 64}],
+        "projects": [{"id": "proj", "name": "Example Project", "source_refs": refs,
+                      "technology_tags": texts[:2],
+                      "evidence": [{"id": key, "kind": "project_highlight", "text": text, "source_refs": refs}
+                                   for key, text in zip(ids, texts, strict=True)]}],
+        "skills": [{"id": "s1", "name": "Python", "support_status": "supported", "origin": "user",
+                    "confidence": 1.0, "evidence_refs": [ids[0], ids[2]]},
+                   {"id": "s2", "name": "Large Language Models", "support_status": "supported", "origin": "user",
+                    "confidence": 1.0, "evidence_refs": [ids[1], ids[2]]}],
+        "experiences": [], "education": [], "achievements": [], "certifications": [],
+        "volunteering": [], "languages": [], "role_families": [], "domain_tags": [], "responsibility_themes": [],
+    }
+    projected = project_candidate_evidence(profile)
+    assert {item["evidence_id"] for item in projected} >= set(ids)
+    source = "Qualifications:\n" + SKILL
+    job = {"description_cleaned": source, "mandatory_clauses": [root(source, SKILL, "required_skill", compound_operator="AND")]}
+    result = assess(job, [SKILL_NOTE], profile)
+    assert bool(result["application_informational_warnings"]) is applied

@@ -14,7 +14,7 @@ from typing import Any
 
 from fitcv.fit_factors import _language_truth, _verified_expected_language_level, build_candidate_fit_context
 from fitcv.language_requirements import canonical_language_name, language_mentioned, language_only_requirement_wording, multiple_languages_mentioned
-from fitcv.source_clause_context import source_clause_context
+from fitcv.source_clause_context import source_clause_context, strip_source_bullet
 from fitcv.requirement_source_blocks import (
     complete_group_scope,
     noncandidate_source_spans,
@@ -133,13 +133,33 @@ class CandidateApplicationProof:
                 return None
             start, end = matches[0].span()
             context = source_clause_context(source, start, end)
-            # A soft wrap may carry a qualification or modality not included
-            # in the typed quote. Keep that whole requirement under review.
-            continuation = re.match(
-                r"^(?:sein\b|ist\b|aber\b|bereit\b|throughout\b|during\b|"
-                r"but\b|otherwise\b|for the entire\b)", context.next_line, re.I,
+            # A soft wrap may carry a qualifier or modality not included in
+            # the typed quote. If the line has no sentence terminator, accept
+            # only clearly separate requirements (or a real list/heading).
+            # This defaults unknown next-line syntax to review, rather than
+            # maintaining an ever-growing continuation blacklist.
+            next_line = context.next_line
+            next_content = strip_source_bullet(next_line)
+            starts_continuation = bool(re.match(
+                r"^(?:plus|combined with|spoken and|written and|only if|verified by|"
+                r"would|and|or|but|auch|bleiben|und|oder|aber|sein)\b", next_content, re.I,
+            ))
+            independent_next = not starts_continuation and (
+                not next_line or next_content != next_line
+                or bool(re.match(
+                    r"^(?:basic knowledge|strong interest|additional skills|"
+                    r"you (?:are|have|bring)|du (?:bist|hast|bringst))\b", next_line, re.I,
+                ))
+                or bool(re.fullmatch(
+                    r"(?:requirements|qualifications|benefits|your profile|education|"
+                    r"experience|what we offer|responsibilities|anforderungen|qualifikationen):",
+                    next_line, re.I,
+                ))
             )
-            if (continuation or not complete_group_scope(source, start, end)
+            if (starts_continuation
+                    or (not independent_next and not source[start:end].rstrip().endswith((".", "!")))
+                    or (next_line and next_line[0].islower() and not independent_next)
+                    or not complete_group_scope(source, start, end)
                     or noncandidate_source_spans(source, source_blocks(source))(start, end)):
                 return None
             found.append((source, start, end))
@@ -204,10 +224,29 @@ class CandidateApplicationProof:
                 }, f"{degree} {field}")
         return None
 
+    @staticmethod
+    def _applied_action(text: str) -> bool:
+        return bool(
+            re.match(
+                r"^(?:(?:I|we)\s+)?(?:built|implemented|developed|created|used|"
+                r"delivered|deployed|integrated|analyzed|analysed|validated|tested|"
+                r"automated|evaluated|maintained|optimized|optimised)\b", text.strip(), re.I,
+            )
+            and not CandidateApplicationProof._hypothetical(text)
+        )
+
+    @staticmethod
+    def _hypothetical(text: str) -> bool:
+        return bool(re.search(
+            r"\b(?:no|not|without|lack\w*|future|hypothetical|could|would|may|might|should|will|"
+            r"propos\w*|intend\w*|plan\w*|learning|interested in|expected to|next phase|"
+            r"optionally|conditional\w*|if needed)\b", text, re.I,
+        ))
+
     def _skill_evidence(self, skill: str) -> str | None:
-        # Use the same candidate projection as matching. A supported linked
-        # skill still needs a literal tool mention in a source-backed practical
-        # project/work record, not a coursework-only or broad relevance hit.
+        # Use the same candidate projection as matching, but initial practical
+        # experience requires an affirmative use/implementation, not a bare
+        # supported skill label or a planned future project.
         if self._projected is None:
             from fitcv.evidence import project_candidate_evidence
 
@@ -219,16 +258,29 @@ class CandidateApplicationProof:
                 self._projected = []
         aliases = {"large language models", "llm", "llms"} if skill in {"large language models", "llm", "llms"} else {skill}
         literal = re.compile(r"(?<![\w+#])(?:" + "|".join(re.escape(x) for x in sorted(aliases)) + r")(?![\w+#])", re.I)
-        for item in self._projected:
-            if (item.get("source_section") not in {"projects", "experiences"}
-                    or not item.get("evidence_id") or not item.get("content_hash")
-                    or not self._refs(item)
-                    or not aliases.intersection(str(x).casefold() for x in item.get("skills") or [])):
-                continue
+        linked = [
+            item for item in self._projected
+            if (item.get("source_section") in {"projects", "experiences"}
+                and item.get("evidence_id") and item.get("content_hash") and self._refs(item)
+                and aliases.intersection(str(x).casefold() for x in item.get("skills") or []))
+        ]
+        for item in linked:
             text = str(item.get("text") or "")
-            if literal.search(text) and not re.search(
-                r"\b(?:no|not|without|lack\w*|learning|plan(?:ned)? to|interested in)\b", text, re.I,
-            ):
+            if not literal.search(text) or self._hypothetical(text):
+                continue
+            if self._applied_action(text):
+                return str(item["evidence_id"])
+            # A canonical project technology tag records the actual stack
+            # only when the same project has independently sourced evidence
+            # of completed implementation. Do not treat other prose as a tag.
+            parent = next((record for record in _objects(self.profile.get("projects"))
+                           if record.get("id") == item.get("parent_id")), None)
+            if (str(item["evidence_id"]).startswith("project_technology_")
+                    and parent and self._refs(parent)
+                    and text in (parent.get("technology_tags") or [])
+                    and any(peer.get("parent_id") == item["parent_id"]
+                            and self._applied_action(str(peer.get("text") or ""))
+                            for peer in linked)):
                 return str(item["evidence_id"])
         return None
 
