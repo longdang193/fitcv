@@ -302,6 +302,189 @@ def test_exact_live_phd_field_and_year_alternatives_do_not_remove_credential():
     assert _screen(optional)["passed"]
 
 
+def _live_phd_field_or_job():
+    """Exact source anchoring and child geometry from live Zalando source 241."""
+    quote = "a PhD student in Economics or a related field, in your third year or later"
+    return _job("PhD Economics Internship", description_cleaned=quote, mandatory_clauses=[
+        _clause(quote, kind="education", occurrence_id="edu-1",
+                value="PhD student in Economics or a related field, in the third year or later",
+                compound_operator="OR", child_occurrence_ids=["edu-1a", "edu-1b"]),
+        _clause("in Economics", kind="education", occurrence_id="edu-1a",
+                value="PhD student in Economics", compound_child=True),
+        _clause("a related field", kind="education", occurrence_id="edu-1b",
+                value="PhD student in a related field", compound_child=True),
+        _clause("in your third year or later", kind="education", occurrence_id="edu-2",
+                value="At least in the third year of the PhD"),
+    ])
+
+
+def test_live_phd_field_or_requires_shared_doctoral_enrolment():
+    job = _live_phd_field_or_job()
+    result = _screen(job)
+    mark = result["rejected"][0]["marks"][0]
+    assert mark["code"] == "objective_credential_conflict"
+    assert mark["details"]["requirement"] == "current_doctorate_enrolment"
+    assert mark["details"]["source_quote"] == job["description_cleaned"]
+    no_profile = _screen(job, _profile(education=[]))
+    assert no_profile["passed_records"][0]["marks"][0]["code"] == "objective_credential_review"
+    possible = _profile(education=[*_profile()["education"], {"degree": "PhD", "field": "Economics"}])
+    assert _screen(job, possible)["passed_records"][0]["marks"][0]["code"] == "objective_credential_review"
+    current_phd = _profile(education=[{"degree": "PhD", "field": "Economics", "end": "Present"}])
+    assert _screen(job, current_phd)["passed_records"][0]["marks"][0]["details"]["requirement"] == "current_doctorate_year"
+
+
+@pytest.mark.parametrize("shape", ["master", "split", "extra_or", "trailing", "preceding", "trailing_parenthetical", "preceding_parenthetical", "multi_span", "parent_multi_span", "missing", "unknown", "preferred", "unverified_parent", "negated"])
+def test_doctoral_or_does_not_invent_proof_for_other_or_incomplete_alternatives(shape):
+    job = _live_phd_field_or_job()
+    parent, first, second, _ = job["mandatory_clauses"]
+    if shape == "master":
+        quote = "a PhD student in Economics or a master's student"
+        job["description_cleaned"] = quote
+        parent["source_spans"][0]["text"] = quote
+        second["source_spans"][0]["text"] = "a master's student"
+        second["value"] = "Master's student"
+    elif shape == "split":
+        parent["source_spans"][0]["text"] = "a PhD student in Economics"
+    elif shape == "extra_or":
+        quote = job["description_cleaned"] + " or equivalent industry experience"
+        job["description_cleaned"] = quote
+        parent["source_spans"][0]["text"] = quote
+    elif shape == "trailing":
+        job["description_cleaned"] += " or equivalent industry experience"
+    elif shape == "preceding":
+        job["description_cleaned"] = "A master's student or " + job["description_cleaned"]
+    elif shape == "trailing_parenthetical":
+        job["description_cleaned"] += " (or a master's student with relevant experience)"
+    elif shape == "preceding_parenthetical":
+        job["description_cleaned"] = "A master's student or (" + job["description_cleaned"] + ")"
+    elif shape == "parent_multi_span":
+        alternative = "Candidates with a master's degree and relevant work experience may also apply"
+        job["description_cleaned"] += ". " + alternative
+        parent["source_spans"].append({"source_field": "description", "text": alternative})
+    elif shape == "multi_span":
+        job["description_cleaned"] += ". Applicants with a master's degree are welcome."
+        second["source_spans"].append({"source_field": "description", "text": "a master's degree"})
+    elif shape == "missing":
+        job["mandatory_clauses"].remove(second)
+    elif shape == "unknown":
+        second["source_grounding"] = "unverified"
+    elif shape == "preferred":
+        job["description_cleaned"] = "Ideally: " + job["description_cleaned"]
+    elif shape == "unverified_parent":
+        parent["source_grounding"] = "unverified"
+    elif shape == "negated":
+        job["description_cleaned"] += " is not required"
+    result = _screen(job)
+    assert result["passed"]
+    marks = result["passed_records"][0]["marks"]
+    if shape == "unverified_parent":
+        assert marks[0]["code"] == "objective_credential_review"
+    else:
+        assert not marks
+
+
+_PHD_SCOPE_TEST_QUOTE = "a PhD student in Statistics or a related field"
+
+
+def _production_phd_scope_job(description, *, occurrence="first"):
+    from fitcv.enrich import merge_scraped_and_enriched
+
+    quote = _PHD_SCOPE_TEST_QUOTE
+    start = description.index(quote) if occurrence == "first" else description.rindex(quote)
+
+    def clause(value, text, occurrence_id, **kwargs):
+        left = description.index(text, start)
+        record = _clause(text, kind="education", occurrence_id=occurrence_id, value=value, **kwargs)
+        record["source_spans"][0].update(start=left, end=left + len(text))
+        return record
+
+    job = merge_scraped_and_enriched(
+        _job("Statistics internship", description=description),
+        {"seniority": "entry", "mandatory_clauses": [
+            clause(quote, quote, "parent", compound_operator="OR", child_occurrence_ids=["field", "related"]),
+            clause("PhD student in Statistics", "in Statistics", "field"),
+            clause("PhD student in a related field", "a related field", "related"),
+        ]},
+    )
+    # Exercise the actual enrichment graph verifier, rather than fabricating
+    # verified metadata on an otherwise impossible source geometry.
+    assert len(job["mandatory_clauses"]) == 3
+    assert all(clause["source_grounding"] == "verified" and clause["required"] is True
+               for clause in job["mandatory_clauses"])
+    assert job["mandatory_clauses"][0]["source_spans"][0]["start"] == start
+    return job
+
+
+@pytest.mark.parametrize("description", [
+    "You do not need to be {q}.",
+    "It is not necessary to be {q}.",
+    "Preferred qualifications: {q}.",
+    "Preferred qualifications\n- Familiarity with Python\n- {q}\n- SQL",
+    "Preferred qualifications:\n- You are {q}.",
+    "Preferred qualifications:\n- Currently {q}.",
+    "You are {q} (preferred but not required).",
+    "You are {q} (optional).",
+    "You are {q}\n(optional).",
+    "You are {q}. We also consider master's students.",
+    "You are {q}. Applicants with equivalent professional experience may apply.",
+    "You are {q}. Applicants with a master's degree can also apply.",
+    "You are {q}. Applicants without a PhD may apply.",
+    "You are {q}. Applicants without a Ph.D. may apply.",
+    "You are {q}. Non-doctoral candidates are welcome.",
+    "You are {q} or a master's student.",
+    "You are {q} (or a master's student).",
+    "Our last intern was {q}.",
+])
+def test_shared_phd_scope_does_not_exclude_on_optional_or_alternative_source(description):
+    job = _production_phd_scope_job(description.format(q=_PHD_SCOPE_TEST_QUOTE))
+    assert _screen(job)["passed"]
+    assert assess_objective_prerequisites(job, _profile()) == []
+
+
+@pytest.mark.parametrize("description", [
+    "You are {q}.",
+    "Applicants must be {q}.",
+    "Preferred qualifications:\n- Applicants must be {q}.",
+    "Applicants must be {q}. Candidates must also hold a master's degree.",
+    "Applicants must be {q}. Python or equivalent research experience is required.",
+    "REQUIRED QUALIFICATIONS\n- {q}\n- Research experience\n\nPREFERRED\n- Familiarity with Python",
+    "Preferred qualifications\n- Python\n\nREQUIRED QUALIFICATIONS\n- {q}",
+])
+def test_shared_phd_scope_retains_actual_mandatory_requirement(description):
+    job = _production_phd_scope_job(description.format(q=_PHD_SCOPE_TEST_QUOTE))
+    assert _screen(job)["rejected"][0]["reasons"] == ["objective_credential_conflict"]
+
+
+def test_repeated_phd_quote_uses_verified_occurrence_not_first_text_match():
+    q = _PHD_SCOPE_TEST_QUOTE
+    optional_second = _production_phd_scope_job(
+        f"Our last intern was {q}. Optional: {q}.", occurrence="last"
+    )
+    assert _screen(optional_second)["passed"]
+    mandatory_second = _production_phd_scope_job(
+        f"Optional: {q}. Mandatory: {q}.", occurrence="last"
+    )
+    assert _screen(mandatory_second)["rejected"][0]["reasons"] == ["objective_credential_conflict"]
+
+
+def test_repeated_phd_quote_without_offsets_cannot_establish_shared_proof():
+    q = _PHD_SCOPE_TEST_QUOTE
+    job = _production_phd_scope_job(f"You are {q}. Optional: {q}.")
+    for clause in job["mandatory_clauses"]:
+        for span in clause["source_spans"]:
+            span.pop("start")
+            span.pop("end")
+    assert _screen(job)["passed"]
+
+
+def test_shared_phd_invalid_supplied_offset_cannot_fall_back_to_another_occurrence():
+    q = _PHD_SCOPE_TEST_QUOTE
+    job = _production_phd_scope_job(f"You are {q}.")
+    parent = job["mandatory_clauses"][0]["source_spans"][0]
+    parent["start"] += 1
+    assert _screen(job)["passed"]
+
+
 def test_fos_school_placement_requires_school_stage_and_title_only_is_review():
     job = _source_job("FOS-Praktikant (m/w/d) – Marketing", "Praxisplatz für Dein FOS-Jahrespraktikum", kind="employment_constraint")
     assert _screen(job)["rejected"][0]["reasons"] == ["objective_credential_conflict"]
