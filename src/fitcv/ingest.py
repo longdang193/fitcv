@@ -390,6 +390,17 @@ def _normalize_linkedin_job(job: dict[str, Any]) -> dict[str, Any]:
     mapped = {_CAMEL_TO_SNAKE.get(key, key): value for key, value in job.items()}
     description = str(mapped.get("description") or "")
     source_provider = str(job.get("source") or "linkedin").strip().lower() or "linkedin"
+    # Aggregated LinkedIn exports retain the original date and applicant count
+    # in sourceRecord even when their corresponding wrapper fields are empty.
+    # Only use a same-ID source record, never overwrite explicit wrapper data.
+    source_record = job.get("sourceRecord") or job.get("source_record")
+    source_id = str(job.get("sourceJobId") or job.get("source_job_id") or job.get("id") or "")
+    if (source_provider == "linkedin" and isinstance(source_record, dict)
+            and source_id and str(source_record.get("id") or "") == source_id):
+        if not mapped.get("published_at") and source_record.get("postedDate"):
+            mapped["published_at"] = str(source_record["postedDate"]).split("T", 1)[0]
+        if not mapped.get("applications_count") and source_record.get("applicationsCount"):
+            mapped["applications_count"] = source_record["applicationsCount"]
     mapped.update(
         {
             "source_provider": source_provider,

@@ -7,6 +7,7 @@ qualifications or field similarity are grounds for rejection here.
 from __future__ import annotations
 
 import re
+from datetime import datetime, timezone
 from collections.abc import Mapping
 from typing import Any
 
@@ -17,14 +18,14 @@ _DOCTORATE = re.compile(r"\b(?:ph\.?\s*d\.?|doctorat(?:e|al)|doktorand(?:in)?|pr
 _UNIVERSITY = re.compile(r"\b(?:master|bachelor|m\.?\s*sc\.?|b\.?\s*sc\.?|m\.?\s*a\.?|b\.?\s*a\.?)\b", re.I)
 _PHD_ENROLMENT = re.compile(r"\b(?:ph\.?\s*d\.?|doctoral)\s+(?:student|candidate)\b|\b(?:doktorand(?:in)?|promovierend[eern]*)\b", re.I)
 _PHD_YEAR_STAGE = re.compile(r"\b(?:in (?:your|the) (?:third|3rd) year or later|(?:at least|minimum) (?:the )?third year)\b", re.I)
-_SCHOOL_ROLE = re.compile(r"\bschülerpraktikum\b|\bschool\s+(?:pupil|student)\s+internship\b", re.I)
-_SCHOOL_CONDITION = re.compile(r"\b(?:schulzeit|schulferien|school\s+holidays|currently\s+attend\w*\s+school)\b", re.I)
+_SCHOOL_ROLE = re.compile(r"\bschülerpraktikum\b|\bfos[- ]praktik\w*|\bschool\s+(?:pupil|student)\s+internship\b", re.I)
+_SCHOOL_CONDITION = re.compile(r"\b(?:schulzeit|schulferien|school\s+holidays|currently\s+attend\w*\s+school|fachoberschule|fos[- ]jahrespraktikum)\b", re.I)
 _OPTIONAL = re.compile(r"\b(?:preferred|desirable|optional|ideally|nice\s+to\s+have|wünschenswert|idealerweise|von vorteil|plus)\b", re.I)
 _AMBIGUOUS_ALT = re.compile(r"\b(?:or|oder)\b(?!\s+(?:a\s+)?related\s+(?:field|discipline)\b)", re.I)
-_MANDATORY_INTERNSHIP = re.compile(r"\bmandatory internship\b|\bcompulsory internship\b|\bpflichtpraktik(?:um(?:s)?|a)\b", re.I)
+_MANDATORY_INTERNSHIP = re.compile(r"\bmandatory internship\b|\bcompulsory internship\b|\bpflichtpraktik(?:um(?:s)?|a|ant(?:in|:in|\*in)?)\b", re.I)
 _MANDATORY_INTERNSHIP_PROOF = re.compile(
     r"\b(?:prescribed|required|proof|confirmation|regulations|must|curricul\w*|"
-    r"nachweis|vorgeschrieben|prüfungsordnung|studienordnung|pflichtpraktikum)\b", re.I
+    r"nachweis|vorgeschrieben|prüfungsordnung|studienordnung|pflichtpraktik(?:um|ant))\b", re.I
 )
 _WORK_PERMIT = re.compile(r"\b(?:work permit|right to work|work authori[sz]ation|arbeitserlaubnis|arbeitsgenehmigung)\b", re.I)
 # Only unqualified *total professional experience* upper bounds are directly
@@ -190,7 +191,10 @@ def assess_objective_prerequisites(
     phd_context = any(_PHD_ENROLMENT.search(quote) for quote, _, _ in quotes)
     for quote, verified, is_or in quotes:
         ambiguous_alternative = is_or or bool(_AMBIGUOUS_ALT.search(quote))
-        if _PHD_ENROLMENT.search(quote) and not ambiguous_alternative and not doctorate:
+        # "or a related field" and "third year or later" are alternatives
+        # within the required PhD status, not alternatives to that status.
+        phd_alternative = is_or or bool(_AMBIGUOUS_ALT.search(re.sub(r"\bor\s+later\b|\boder\s+später\b", "", quote, flags=re.I)))
+        if _PHD_ENROLMENT.search(quote) and not phd_alternative and not doctorate:
             conflict = verified and university and not unknown_active_level
             add("current_doctorate_enrolment", quote, conflict=conflict,
                 detail="Required current doctoral enrolment conflicts with the documented active degree stage." if conflict else "Current doctoral enrolment is not confirmed.")
@@ -227,7 +231,7 @@ def assess_objective_prerequisites(
         # Alternatives between study and examination regulations do not make
         # the internship voluntary. Only a genuinely different internship
         # option prevents the mandatory requirement from being marked.
-        if (_MANDATORY_INTERNSHIP.search(quote) and _MANDATORY_INTERNSHIP_PROOF.search(quote)
+        if (_MANDATORY_INTERNSHIP.search(quote) and (_MANDATORY_INTERNSHIP_PROOF.search(quote) or re.search(r"\bpflichtpraktikant", quote, re.I))
                 and prefs.get("mandatory_internship") is not True
                 and not re.search(r"\b(?:voluntary|freiwillig\w*|optional|thesis|abschlussarbeit)\b", quote, re.I)
                 and not is_or):
@@ -239,10 +243,23 @@ def assess_objective_prerequisites(
     # mixed internship/thesis/voluntary roles are not treated as mandatory.
     source = _text(job.get("description_cleaned") or job.get("description"))
     if (prefs.get("mandatory_internship") is not True and _MANDATORY_INTERNSHIP.search(title)
-            and not re.search(r"\b(?:or|oder)\b|/|\(pflicht-\)", title, re.I)
+            and not re.search(r"\b(?:freiwillig\w*|voluntary|thesis|abschlussarbeit)\b|\(pflicht-\)", title, re.I)
             and _MANDATORY_INTERNSHIP.search(source)
             and not re.search(r"pflichtpraktikum\s*(?:/|oder|or)\s*(?:freiwillig|voluntary)|(?:freiwillig|voluntary)\w*\s+(?:praktikum|internship)\s*(?:/|oder|or)", source, re.I)):
         add("mandatory_internship", title, detail="University-mandated internship status is not confirmed for the explicitly labelled mandatory internship.")
+    if _SCHOOL_ROLE.search(title) and "current_school_enrolment" not in result and (university or doctorate):
+        add("current_school_enrolment", title, detail="A school-stage placement appears incompatible with the active degree stage; confirm the target school status.")
+    if (university or doctorate) and re.search(r"\b(?:dual(?:es|er|e)\s+(?:studium|student)|duale[rn]?\s+student|berufsbegleitende[rn]?(?::r)?\s+(?:student|masterstudent))\b", title, re.I):
+        # A second degree is a possible choice, not a credential conflict.
+        # Do not silently assume that the applicant wants to restart study.
+        add("new_degree_program_intent", title, detail="This is a new degree program, not a regular junior vacancy; confirm that the candidate wants this study path.")
+    months = {"januar": 1, "februar": 2, "märz": 3, "april": 4, "mai": 5, "juni": 6, "juli": 7, "august": 8, "september": 9, "oktober": 10, "november": 11, "dezember": 12}
+    for quote, verified, is_or in quotes:
+        start = re.fullmatch(r"(?:start|studienstart|ausbildungsbeginn)\s*:\s*(" + "|".join(months) + r")\s+(20\d{2})(?:\s*\([^)]*\))?", quote, re.I)
+        if verified and not is_or and start:
+            now = datetime.now(timezone.utc)
+            if (int(start[2]), months[start[1].casefold()]) < (now.year, now.month):
+                add("stale_cohort_start", quote, detail="The source explicitly names a cohort start in the past; confirm that this vacancy has an updated intake date.")
     return list(result.values())
 
 

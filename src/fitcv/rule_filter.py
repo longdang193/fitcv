@@ -30,6 +30,7 @@ from fitcv.fit_factors import (
     build_candidate_fit_context,
     compile_fit_factor_evaluator,
 )
+from fitcv.normalize import parse_applications_count, parse_applications_count_lower_bound
 from fitcv.semantic_snapshot import compile_semantic_policy, resolve_semantic_value
 from fitcv.screening_prerequisites import assess_objective_prerequisites
 
@@ -646,8 +647,21 @@ def check_applicant_count(
     max_count = global_settings.get("global_job_filters.applications_count_max")
     if max_count is None:
         return True
-    # Prefer the parsed integer from normalize.py; fall back to raw string field
-    count = job.get("applications_count_int", job.get("applications_count"))
+    # Legacy integers represent "over 200" as 200; use the precise lower
+    # bound when source text is available, including older normalized rows.
+    count = job.get("applications_count_lower_bound")
+    if count is None:
+        legacy = job.get("applications_count_int")
+        raw = str(job.get("applications_count") or "")
+        bound = parse_applications_count_lower_bound(raw)
+        # Respect an explicitly supplied parsed count; repair only the
+        # recognizable legacy strict-bound representation of the same text.
+        if legacy is None or (bound is not None and legacy == parse_applications_count(raw) and bound > legacy):
+            count = bound
+        else:
+            count = legacy
+    if count is None:
+        count = job.get("applications_count")
     if count is None:
         return True  # fail open
     try:
@@ -694,6 +708,22 @@ def resolve_global_prefilter_settings(config: Mapping[str, Any] | None) -> dict[
     return settings
 
 
+
+# Do not exclude employment with training benefits or paid apprenticeships.
+# Require independently corroborating source signals: a training provider,
+# a course funding voucher, and an offer of learning/instruction rather than
+# performing a job. These literal patterns are deliberately narrow.
+def is_training_only_listing(job: Mapping[str, Any]) -> bool:
+    source = str(job.get("description_cleaned") or job.get("description") or "")
+    return bool(
+        re.search(r"\b(?:zertifizierter\s+bildungsträger|certified\s+training\s+provider)\b", source, re.I)
+        and re.search(r"\b(?:bildungsgutschein|training\s+voucher)\b", source, re.I)
+        and re.search(r"\b(?:teilnehmende\b.{0,400}\b(?:vorbereiten|vor)|das\s+wirst\s+du\s+lernen|online[- ]unterricht)\b", source, re.I | re.S)
+        and re.search(r"\b(?:weiterbildung|training\s+course)\b", source, re.I)
+        and not re.search(r"\b(?:wir\s+stellen\s+dich\s+ein|wir\s+suchen\s+dich\s+als|we\s+are\s+hiring|employment\s+contract|arbeitsvertrag)\b", source, re.I)
+    )
+
+
 def apply_pre_enrichment_global_filters(
     jobs: list[dict[str, Any]],
     global_settings: dict[str, Any] | None,
@@ -706,19 +736,16 @@ def apply_pre_enrichment_global_filters(
     Returns the same shape as apply_rule_filters:
         {"passed": [job_url, ...], "rejected": [{"job_url": ..., "reasons": [...]}, ...]}
 
-    When global_settings is None or empty, all jobs pass (filters disabled).
+    When global_settings is None or empty, age/count filters are disabled;
+    a proven non-vacancy course is still not an employment opportunity.
     """
     global_settings = resolve_global_prefilter_settings(global_settings)
-    if not global_settings:
-        return {
-            "passed": [str(j.get("job_url", "")) for j in jobs],
-            "rejected": [],
-        }
-
-    checks: list[tuple[str, Any]] = [
-        ("job_too_stale",               lambda j: check_freshness(j, global_settings)),
-        ("applications_count_exceeded", lambda j: check_applicant_count(j, global_settings)),
-    ]
+    checks: list[tuple[str, Any]] = [("non_vacancy_training", lambda j: not is_training_only_listing(j))]
+    if global_settings:
+        checks.extend([
+            ("job_too_stale", lambda j: check_freshness(j, global_settings)),
+            ("applications_count_exceeded", lambda j: check_applicant_count(j, global_settings)),
+        ])
 
     passed: list[str] = []
     rejected: list[dict[str, Any]] = []
@@ -853,6 +880,8 @@ def apply_rule_filters(
                 )
             )
 
+        if is_training_only_listing(job):
+            reasons.append("non_vacancy_training")
         early_career_category = is_explicit_early_career_role(job)
         for prerequisite in assess_objective_prerequisites(job, candidate_profile):
             marks.append(prerequisite)

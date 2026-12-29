@@ -292,3 +292,79 @@ def test_objective_prerequisite_confirmation_blocks_submission_not_cv_content():
     assert objective_prerequisite_confirmation_messages(_source_job("Internship", "Fluent German required"), _profile()) == []
     assert not is_explicit_student_or_entry_level_role(_job("Oberarzt (m/w/d) Intern im Zentrum", seniority="senior", experience_level="Internship"))
     assert is_explicit_student_or_entry_level_role(_job("Data Science Intern"))
+
+
+def test_exact_live_phd_field_and_year_alternatives_do_not_remove_credential():
+    quote = "a PhD student in Economics or a related field, in your third year or later"
+    job = _source_job("PhD Economics Internship", quote, kind="education")
+    assert _screen(job)["rejected"][0]["marks"][0]["details"]["requirement"] == "current_doctorate_enrolment"
+    optional = _source_job("Internship", "a PhD student or a master's student, in your third year or later", kind="education", compound_operator="OR")
+    assert _screen(optional)["passed"]
+
+
+def test_fos_school_placement_requires_school_stage_and_title_only_is_review():
+    job = _source_job("FOS-Praktikant (m/w/d) – Marketing", "Praxisplatz für Dein FOS-Jahrespraktikum", kind="employment_constraint")
+    assert _screen(job)["rejected"][0]["reasons"] == ["objective_credential_conflict"]
+    result = _screen(_job("Schülerpraktikum Industriemechaniker", description_cleaned="Explore our workshop."))
+    assert result["passed_records"][0]["marks"][0]["code"] == "objective_credential_review"
+
+
+def test_mandatory_internship_label_slash_is_topic_not_alternative():
+    job = _source_job("Pflichtpraktikum (m/w/d) Brand Management/ Social Media", "Pflichtpraktikant:in", kind="employment_constraint")
+    marks = _screen(job)["passed_records"][0]["marks"]
+    assert marks[0]["details"]["requirement"] == "mandatory_internship"
+    mixed = _job("Pflichtpraktikum oder freiwilliges Praktikum", description_cleaned="pflichtpraktikum oder freiwilliges praktikum")
+    assert not _screen(mixed)["passed_records"][0]["marks"]
+
+
+def test_new_degree_and_stale_cohort_mark_review_not_hard_gate():
+    job = _source_job("Berufsbegleitende:r Student:in M.Eng. Informationstechnologie", "Start: Januar 2025 (Wintersemester)", kind="employment_constraint")
+    marks = _screen(job)["passed_records"][0]["marks"]
+    assert {m["details"]["requirement"] for m in marks} == {"new_degree_program_intent", "stale_cohort_start"}
+    assert all(m["code"] == "objective_credential_review" for m in marks)
+    job = _job("2027 Dualer Student (m/w/d) Data Science (B. Sc.)")
+    assert _screen(job)["passed_records"][0]["marks"][0]["details"]["requirement"] == "new_degree_program_intent"
+
+
+def test_training_course_not_vacancy_but_employee_training_benefit_is_safe():
+    course = _job("KI-Manager (m/w/d)", description="Als zertifizierter Bildungsträger bereiten wir Teilnehmende praxisnah auf den Beruf vor. Die Weiterbildung wird über einen Bildungsgutschein finanziert. 100 % Online-Unterricht. Das wirst du lernen.")
+    vacancy = _job("KI-Engineer", job_url="https://example.test/jobs/b", description="Wir suchen dich als KI Engineer. Weiterbildung und Bildungsgutschein möglich.")
+    assert apply_pre_enrichment_global_filters([course, vacancy], {})["rejected"] == [{"job_url": course["job_url"], "reasons": ["non_vacancy_training"]}]
+    assert _screen(course)["rejected"][0]["reasons"] == ["non_vacancy_training"]
+    assert _screen(vacancy)["passed"]
+
+
+def test_nested_linkedin_source_preserves_metadata_and_strict_bound():
+    from fitcv.normalize import normalize_job
+    raw = {"id": "123", "jobUrl": "https://de.linkedin.com/jobs/view/analyst-123", "source": "linkedin", "sourceJobId": "123", "title": "Data Analyst", "description": "Build models.", "publishedAt": "", "sourceRecord": {"id": "123", "postedDate": "2026-12-28T00:00:00.000Z", "applicationsCount": "Over 200 applicants"}}
+    out = normalize_job(raw)
+    assert out["published_at"] == "2026-12-28"
+    assert out["applications_count_int"] == 200 and out["applications_count_lower_bound"] == 201
+    assert apply_pre_enrichment_global_filters([out], {"global_job_filters.applications_count_max": 200, "global_job_filters.max_age_days": 100000})["rejected"][0]["reasons"] == ["applications_count_exceeded"]
+    raw["sourceRecord"]["id"] = "other"
+    now = normalize_job(raw)
+    assert not now.get("published_at") and now["applications_count_lower_bound"] is None
+
+
+def _mirror_pair(city1="Garching, Bavaria, Germany", city2="Garching bei München, Deutschland"):
+    description = "The student will support product management processes and monitor results. " * 7
+    return [
+        {"id": "123", "source": "linkedin", "jobUrl": "https://de.linkedin.com/jobs/view/portfolio-123", "title": "Portfolio Student", "description": description, "location": city1, "companyName": "Acme GmbH", "publishedAt": "2026-12-28", "applicationsCount": "Over 200 applicants"},
+        {"id": "x", "source": "indeed", "jobUrl": "https://de.indeed.com/viewjob?jk=x", "title": "Portfolio Student", "description": description.upper(), "location": city2, "companyName": "Acme", "publishedAt": "2026-12-27", "applyUrl": "https://careers.acme.com/jobs/123"},
+    ]
+
+
+def test_corroborated_exact_copy_singleton_quota_keeps_direct_link_and_source_count():
+    kept, excluded = normalize_batch_with_exclusions(_mirror_pair())
+    assert len(kept) == len(excluded) == 1
+    assert excluded[0]["dedupe_match_kind"] == "corroborated_cross_provider_exact_copy"
+    assert kept[0]["apply_url"] == "https://careers.acme.com/jobs/123"
+    assert kept[0]["applications_count_lower_bound"] == 201
+    assert kept[0]["applications_count_bound_source_url"] == excluded[0]["job_url"]
+
+
+@pytest.mark.parametrize("field,value", [("applyUrl", "https://careers.acme.com/jobs/456"), ("location", "München, Germany"), ("companyName", "Other Employer"), ("description", "Different content " * 30)])
+def test_exact_copy_quota_does_not_merge_conflicting_requisition_or_location(field, value):
+    jobs = _mirror_pair()
+    jobs[0][field] = value
+    assert len(normalize_batch_with_exclusions(jobs)[0]) == 2

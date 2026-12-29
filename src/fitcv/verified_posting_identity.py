@@ -1,8 +1,8 @@
 """Conservative cross-provider posting consolidation and employer attribution.
 
-A shared posting URL/requisition is necessary (not just similar copy) to
-consolidate. Original provider records remain in the intake ledger; only one
-representative continues to the paid enrichment stage.
+Shared posting targets are preferred. A narrowly corroborated cross-provider
+exact-copy pair can share a quota while its original provider records remain
+in the intake ledger. Distinct known requisitions and locations stay separate.
 """
 
 from __future__ import annotations
@@ -166,6 +166,50 @@ def _attributed_employer(job: dict[str, Any], donors: list[dict[str, Any]]) -> N
         return
 
 
+def _exact_copy_body(job: Mapping[str, Any]) -> str:
+    # Do not erase punctuation or meaningful variants. Only layout whitespace
+    # and case are disregarded, and boilerplate-only snippets cannot qualify.
+    body = _SPACE.sub("", _key(job.get("description")))
+    return hashlib.sha256(body.encode("utf-8")).hexdigest() if len(body) >= 300 else ""
+
+
+def _company_legal_name(job: Mapping[str, Any]) -> str:
+    return re.sub(r"\s+gmbh$", "", _key(job.get("company_name")))
+
+
+def _exact_copy_locality(left: Mapping[str, Any], right: Mapping[str, Any]) -> bool:
+    a_city, a_country = _locality(left)
+    b_city, b_country = _locality(right)
+    if not a_country or a_country != b_country or not a_city or not b_city:
+        return False
+    return a_city == b_city or a_city.startswith(b_city + " bei ") or b_city.startswith(a_city + " bei ")
+
+
+def _direct_posting_target(job: Mapping[str, Any]) -> str | None:
+    target = posting_target(job.get("apply_url"))
+    if target and not target.startswith(("linkedin:job:", "indeed:job:")):
+        return target
+    return None
+
+
+def _exact_copy_pair(left: Mapping[str, Any], right: Mapping[str, Any]) -> str | None:
+    # One direct posting and one provider-only mirror; never turn two known
+    # different requisitions into one just because their descriptions match.
+    if {_key(left.get("source_provider")), _key(right.get("source_provider"))} != {"linkedin", "indeed"}:
+        return None
+    if not _company_legal_name(left) or _company_legal_name(left) != _company_legal_name(right):
+        return None
+    if not _exact_copy_locality(left, right) or not _compatible_mode(left, right):
+        return None
+    a, b = _direct_posting_target(left), _direct_posting_target(right)
+    if bool(a) == bool(b):
+        return None
+    missing = right if a else left
+    if _text(missing.get("apply_url")) and posting_target(missing.get("apply_url")) != posting_target(missing.get("job_url")):
+        return None
+    return a or b
+
+
 def consolidate_verified_postings(
     indexed_jobs: list[tuple[int, dict[str, Any]]],
 ) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
@@ -214,10 +258,45 @@ def consolidate_verified_postings(
                 if selected not in group_ids:
                     group_ids.append(selected)
 
+    # Second pass only for unambiguous one-to-one, exact-copy singleton pairs.
+    # Their shared quota is explicitly provisional, not verified same-ID.
+    # Keep both original identities in the ledger and prefer the direct link.
+    exact_buckets: dict[tuple[str, str, str], list[int]] = defaultdict(list)
+    for gi, group in enumerate(groups):
+        if len(group) != 1:
+            continue
+        job = group[0][1]
+        key = (_company_legal_name(job), _key(job.get("title") or job.get("job_title")), _exact_copy_body(job))
+        if all(key):
+            exact_buckets[key].append(gi)
+    probable_groups: dict[int, str] = {}
+    absorbed: set[int] = set()
+    for group_ids in exact_buckets.values():
+        if len(group_ids) != 2:
+            continue
+        a, b = group_ids
+        target = _exact_copy_pair(groups[a][0][1], groups[b][0][1])
+        if target is None:
+            continue
+        groups[a].extend(groups[b])
+        probable_groups[a] = target
+        absorbed.add(b)
+
     kept: list[tuple[int, dict[str, Any]]] = []
     excluded: list[dict[str, Any]] = []
     for group_index, group in enumerate(groups):
-        rep_index, rep = max(group, key=lambda member: (_representative_score(member[1]), -member[0]))
+        if group_index in absorbed:
+            continue
+        probable = group_index in probable_groups
+        rep_index, rep = max(group, key=lambda member: (bool(probable and _direct_posting_target(member[1])), _representative_score(member[1]), -member[0]))
+        # Never lose an observed applicant lower bound by choosing a mirror
+        # without counts. The source URL remains explicit for auditability.
+        observed = [(j.get("applications_count_lower_bound"), j) for _, j in group if isinstance(j.get("applications_count_lower_bound"), int)]
+        if observed:
+            lower_bound, donor = max(observed, key=lambda pair: pair[0])
+            if lower_bound > (rep.get("applications_count_lower_bound") or -1):
+                rep["applications_count_lower_bound"] = lower_bound
+                rep["applications_count_bound_source_url"] = donor.get("job_url")
         # A verified common target/body/locality and mutually compatible names
         # prove the same employer even if the dated representative lacks it.
         if len(group) > 1 and not _text(rep.get("company_name")):
@@ -236,8 +315,8 @@ def consolidate_verified_postings(
                     **duplicate,
                     "input_index": index,
                     "dedupe_reason": "near_duplicate_job_posting",
-                    "dedupe_match_kind": "verified_cross_provider_target",
-                    "dedupe_matching_target": target_matches[group_index],
+                    "dedupe_match_kind": "corroborated_cross_provider_exact_copy" if probable else "verified_cross_provider_target",
+                    "dedupe_matching_target": probable_groups[group_index] if probable else target_matches[group_index],
                     "duplicate_of_job_url": rep.get("job_url"),
                     "duplicate_of_run_job_id": rep.get("run_job_id"),
                 })

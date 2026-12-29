@@ -293,6 +293,20 @@ def parse_applications_count(raw: str) -> int | None:
     return None
 
 
+# A result such as "over 200 applicants" is a strict lower bound, not an
+# exact count. Keep the legacy display integer but distinguish eligibility.
+_OVER_COUNT_RE = re.compile(r"(?:over|plus\s+de|mehr\s+als|mas\s+de|más\s+de)\s*\d+", re.I)
+
+
+def parse_applications_count_lower_bound(raw: str) -> int | None:
+    count = parse_applications_count(raw)
+    if count is None:
+        return int(raw) if raw.isdigit() else None
+    if count and _OVER_COUNT_RE.search(raw):
+        return count + 1
+    return count
+
+
 # ── salary parsing ────────────────────────────────────────────────────────────
 
 # Currency symbol → ISO code
@@ -401,6 +415,9 @@ def normalize_job(job: dict[str, Any]) -> dict[str, Any]:
 
     # Parse numeric fields
     result["applications_count_int"] = parse_applications_count(
+        str(result.get("applications_count", ""))
+    )
+    result["applications_count_lower_bound"] = parse_applications_count_lower_bound(
         str(result.get("applications_count", ""))
     )
     result["salary_structured"] = parse_salary(str(result.get("salary", "")))
