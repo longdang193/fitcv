@@ -10778,12 +10778,13 @@ def test_admin_run_cv_review_action_blocks_zero_accepted_closure_without_confirm
     ]
     assert blocked_events
 
-def test_admin_run_cv_review_batch_action_finalize_path_no_longer_needs_zero_cv_confirmation() -> None:
+@pytest.mark.parametrize("persisted", [True, False])
+def test_admin_run_cv_review_batch_action_finalize_path_no_longer_needs_zero_cv_confirmation(persisted: bool) -> None:
     from fitcv_cp.models import PipelineRun, RunStatus
     from datetime import datetime, timezone
 
     run = PipelineRun(
-        run_id="run-review-batch-blocked",
+        run_id=f"run-review-batch-blocked-{uuid.uuid4()}",
         status=RunStatus.AWAITING_CONTINUE,
         checkpoint_status="awaiting_review",
         triggered_by="admin",
@@ -10810,13 +10811,13 @@ def test_admin_run_cv_review_batch_action_finalize_path_no_longer_needs_zero_cv_
     )
     with patch("fitcv_cp.app.get_run", return_value=run), \
          patch("fitcv_cp.app.render_cv_native_acceptance", return_value=_native_one_page_render_acceptance()), \
-         patch("fitcv_cp.app.insert_cv_version_row", return_value=[]), \
+         patch("fitcv_cp.app.insert_cv_version_row", side_effect=(sqlite_store.insert_cv_version_row if persisted else lambda *_args, **_kwargs: [])), \
          patch("fitcv_cp.app.update_run_cv_generation_debug") as mock_update_debug, \
          patch("fitcv_cp.app.update_run_status") as mock_update_status, \
          patch("fitcv_cp.app.update_run_checkpoint") as mock_update_checkpoint, \
          patch("fitcv_cp.app.append_event") as mock_append:
         resp = TestClient(_app()).post(
-            "/admin/runs/run-review-batch-blocked/cv-review-batch-action",
+            f"/admin/runs/{run.run_id}/cv-review-batch-action",
             data={
                 "action": "approve_as_is",
                 "actor": "operator",
@@ -10827,8 +10828,18 @@ def test_admin_run_cv_review_batch_action_finalize_path_no_longer_needs_zero_cv_
     assert resp.status_code == 303
     assert "hitl_batch_finalized=1" in resp.headers["location"]
     mock_update_debug.assert_called_once()
-    assert mock_update_status.call_count == 2
-    mock_update_checkpoint.assert_called_once()
+    payload = json.loads(mock_update_debug.call_args.args[1])
+    accepted = payload["accepted_artifact_events"][0]
+    if persisted:
+        assert [row["version_id"] for row in sqlite_store.list_cvs_for_run(run.run_id)] == [accepted["artifact_id"]]
+        assert "hitl_closure_blocked" not in resp.headers["location"]
+        assert mock_update_status.call_count == 2
+        mock_update_checkpoint.assert_called_once()
+    else:
+        assert sqlite_store.list_cvs_for_run(run.run_id) == []
+        assert "hitl_closure_blocked=1" in resp.headers["location"]
+        mock_update_status.assert_called_once()
+        mock_update_checkpoint.assert_not_called()
 
 def test_admin_run_cv_review_batch_action_approve_as_is_missing_draft_is_safe_failure() -> None:
     from fitcv_cp.models import PipelineRun, RunStatus
