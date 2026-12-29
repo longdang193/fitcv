@@ -88,7 +88,7 @@ def generation_requirement_support(analysis, job, evidence_ids):
             # The persisted scope proof, not a path of individual leaf verdicts,
             # determines coverage of shared parts.
             return False
-        checks = [has_complete_path(child) for child in row.child_occurrence_ids if child in by_id]
+        checks = [child in by_id and has_complete_path(child) for child in row.child_occurrence_ids]
         return bool(checks) and (any(checks) if row.compound_operator == 'OR' else all(checks))
 
     summaries = []

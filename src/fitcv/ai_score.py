@@ -27,7 +27,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Callable
 
-from fitcv.requirement_source_blocks import exact_clause_quote, source_attested_skill_mode, source_blocks, unquoted_candidate_block_ids
+from fitcv.requirement_source_blocks import exact_clause_quote, literal_skill_mention, source_attested_skill_mode, source_blocks, unquoted_candidate_block_ids
 from fitcv.config import (
     DEFAULT_RANKING_REQUEST_MAX_CHARS,
     get_prompt_replacement,
@@ -1344,6 +1344,8 @@ def build_ranking_job_input(
                     and raw.get("clause_type") in {"required_skill", "technical"}
                     and (quote := exact_clause_quote(raw, source)) is not None):
                 raw = {**raw, "value": quote, "normalized_value": " ".join(quote.casefold().split())}
+                if raw.get("skill_text") and not literal_skill_mention(quote, str(raw["skill_text"])):
+                    raw.pop("skill_text", None)
             job_clause_input.append(raw)
     job_mandatory_clauses = mandatory_clause_records(
         job_clause_input,

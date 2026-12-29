@@ -89,3 +89,13 @@ def test_ranking_uses_exact_skill_source_not_misleading_provider_label():
     j = job("Python", [record])
     ranking = json.loads(build_ranking_job_input(j, {})["job_requirements"])
     assert [r["value"] for r in ranking["mandatory_clauses"]] == ["Python"]
+
+
+def test_ranking_discards_nonliteral_skill_hint():
+    import json
+    from fitcv.ai_score import build_ranking_job_input
+    j = job("Kubernetes", [clause("kube", "Kubernetes", kind="required_skill", skill="Python")])
+    data = json.loads(build_ranking_job_input(j, {})["job_requirements"])
+    assert data["mandatory_clauses"][0]["value"] == "Kubernetes"
+    assert "skill_text" not in data["mandatory_clauses"][0]
+    assert not build_required_skill_descriptors(j, {})
