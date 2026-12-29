@@ -684,7 +684,26 @@ def _execute_requirement_aware_shortlist_stage(
             if not previous.endswith((".", "!", "?")) and unsafe_scope.search(previous):
                 return False
             break
-        tail = source[end:].split("\n", 1)[0].strip().casefold()
+        line_tail, _, following = source[end:].partition("\n")
+        tail = line_tail.strip().casefold()
+        # Cleaned descriptions may wrap a qualifier onto the following line.
+        # Let the existing suffix proof checks see that continuation, but do
+        # not read another normal bullet, paragraph, or section as part of
+        # this requirement. In particular, a bare next-line parenthesis or
+        # "with at least ..." cannot turn a scoped fragment into generic proof.
+        next_line = following.split("\n", 1)[0].strip().casefold()
+        continuation = re.match(
+            r"^(?:[,(;]|\b(?:with|mit|and|und|or|oder|for|fuer|f\u00fcr|"
+            r"at least|minimum|mindestens|noch|not required|not necessary|nicht erforderlich|"
+            r"optional|preferred|preferably|ideally|idealerweise|vorzugsweise|remaining|"
+            r"full[- ]time|part[- ]time|vollzeit|in (?:a|an|one of|einem|einer)|im bereich|an einer)\b)",
+            next_line,
+        )
+        separate_heading = next_line.endswith(":") or re.match(
+            r"^(?:preferred|optional|desirable)\s+(?:qualifications|requirements|skills)\s*:", next_line,
+        )
+        if continuation and not separate_heading and (not tail.strip(".!?") or not tail.startswith((".", "!", "?"))):
+            tail = " ".join(part for part in (tail.strip(".!?"), next_line) if part)
         tail = re.sub(r"^\((?:m/w/d|w/m/d|d/m/w|alle geschlechter)\)\s*", "", tail)
         if not tail or tail.startswith((".", "!", "?")):
             return not bool(re.match(r"^\.?\s*(?:is not required|not necessary|nicht erforderlich)\b", tail))

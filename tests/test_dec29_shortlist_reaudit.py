@@ -2,6 +2,7 @@ from pathlib import Path
 from collections import OrderedDict
 from copy import deepcopy
 
+import pytest
 import yaml
 
 from fitcv import evidence
@@ -276,6 +277,16 @@ def test_unqualified_enrollment_variants_and_truncated_scope_use_literal_source(
         ("Currently enrolled student", "Currently enrolled student", "Preferably:\nCurrently enrolled student", "U"),
         ("Currently enrolled student", "Currently enrolled student", "Not required:\nCurrently enrolled student", "U"),
         ("Currently enrolled student", "Currently enrolled student", "Full-time enrollment:\nCurrently enrolled student", "U"),
+        ("Currently enrolled student", "Currently enrolled student", "Currently enrolled student\n(preferred but not required)", "U"),
+        ("Currently enrolled student", "Currently enrolled student", "Currently enrolled student\nwith at least two semesters remaining", "U"),
+        ("Currently enrolled student", "Currently enrolled student", "Currently enrolled student.\n(not required)", "U"),
+        ("Currently enrolled student", "Currently enrolled student", "Currently enrolled student\nMinimum two semesters remaining", "U"),
+        ("Currently enrolled student", "Currently enrolled student", "Currently enrolled student\nand must remain enrolled for two semesters", "U"),
+        ("Currently enrolled student", "Currently enrolled student", "Currently enrolled student\n- SQL skills", "S"),
+        ("Currently enrolled student", "Currently enrolled student", "Currently enrolled student\nYour responsibilities:\nImprove data quality", "S"),
+        ("Currently enrolled student", "Currently enrolled student", "Currently enrolled student\nPreferred qualifications: SQL", "S"),
+        ("Currently enrolled student", "Currently enrolled student", "Currently enrolled student\n\nwith a separate paragraph", "S"),
+        ("Currently enrolled student", "Currently enrolled student", "Currently enrolled student\n(m/w/d)", "S"),
         ("Currently enrolled student", "currently enrolled student", "You do not have to be a\ncurrently enrolled student.", "U"),
         ("Currently enrolled student", "currently enrolled student", "Applicants must be a full-time\ncurrently enrolled student.", "U"),
         ("Currently enrolled student", "currently enrolled student", "You must be a currently enrolled student.", "S"),
@@ -297,10 +308,11 @@ def test_unqualified_enrollment_variants_and_truncated_scope_use_literal_source(
 
 
 
-def test_separate_verified_conjunct_does_not_invalidate_enrollment_atom():
+@pytest.mark.parametrize("separator", [" ", "\n"])
+def test_separate_verified_conjunct_does_not_invalidate_enrollment_atom(separator):
     quote = "Du bist an einer Hochschule eingeschrieben"
     internship = "musst ein mindestens 4 Monate langes Pflichtpraktikum absolvieren"
-    source = f"{quote} und {internship}."
+    source = f"{quote}{separator}und {internship}."
     first = _clause("edu", "An einer Hochschule eingeschrieben sein", clause_type="education", source_spans=[
         {"source_field": "description", "text": quote, "start": 0, "end": len(quote)}
     ])
