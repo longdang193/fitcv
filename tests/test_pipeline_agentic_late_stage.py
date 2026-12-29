@@ -2520,6 +2520,7 @@ def test_direct_generation_rejects_mismatched_job_or_profile_provenance(
     ("workflow_mode", "workflow_outcome", "incumbent_selected"),
     [("production", "review_required", False), ("production", "accepted", False)],
 )
+@pytest.mark.parametrize("required_note", [False, True])
 @patch("fitcv.pipeline.parse_jobs_file")
 @patch("fitcv.pipeline.load_config")
 def test_run_pipeline_routes_through_agentic_late_stage_when_enabled(
@@ -2549,6 +2550,7 @@ def test_run_pipeline_routes_through_agentic_late_stage_when_enabled(
     workflow_mode: str,
     workflow_outcome: str,
     incumbent_selected: bool,
+    required_note: bool,
 ) -> None:
     class _Reporter:
         def __init__(self) -> None:
@@ -2558,6 +2560,15 @@ def test_run_pipeline_routes_through_agentic_late_stage_when_enabled(
             self.events.append((stage, level, message, payload))
 
     job = _minimal_job()
+    job["description_cleaned"] = "Analyze data and develop analytics products."
+    routine_note = "No degree grade is recorded. Do not invent one."
+    material_note = "Confirm whether the candidate can satisfy the work authorization requirement."
+    if required_note:
+        job["description_cleaned"] += "\nA work permit for Germany."
+        job["mandatory_clauses"] = [{
+            "required": True, "source_grounding": "verified",
+            "source_spans": [{"source_field": "description", "text": "A work permit for Germany."}],
+        }]
     profile = _minimal_profile()
     config = _minimal_config()
     config["cv"]["agentic_late_stage"]["enabled"] = True
@@ -2685,6 +2696,7 @@ def test_run_pipeline_routes_through_agentic_late_stage_when_enabled(
             "pdf_status": "failed" if workflow_outcome == "accepted" else "not_started",
             "render_acceptance": {"render_status": "failed", "page_fit_status": "unresolved"},
             "warnings": ["Human review required"] if workflow_outcome == "review_required" else [],
+            "application_requirements": [routine_note, material_note] if required_note else [routine_note],
         },
     ) as mock_cv_workflow, patch(
         "fitcv.pipeline.analyze_ranked_job",
@@ -2758,7 +2770,12 @@ def test_run_pipeline_routes_through_agentic_late_stage_when_enabled(
             assert stored_version["pdf_status"] == "pending"
         else:
             assert stored_version["pdf_status"] == "failed"
-            assert stored_version["submission_clearance"] == "eligible"
+            assert stored_version["submission_clearance"] == ("blocked" if required_note else "eligible")
+            assert stored_version["review_state"] == ("manual_required" if required_note else "approved")
+        quality = json.loads(stored_version["quality_warnings_json"])
+        assert routine_note in quality["application_informational_warnings"]
+        assert (material_note in quality["application_requirements"]) is required_note
+        assert routine_note in quality["warnings"]
     mock_generate_cv.assert_not_called()
     stage_artifacts = result["stage_transition_artifacts"]["stages"]
     if workflow_mode == "production":

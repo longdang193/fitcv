@@ -9118,6 +9118,9 @@ def test_schema_v8_migrates_to_v9_and_supports_not_validated_persistence_and_pdf
         "pdf_status": "failed",
         "pdf_error_code": "renderer_execution_failed",
         "quality_warnings_json": json.dumps({
+            "application_requirements": ["Provide the requested certificate."],
+            "application_informational_warnings": ["No degree grade recorded."],
+            "application_requirement_assessments": [{"classification": "source_required_review", "message": "Provide the requested certificate."}],
             "termination_reason": "validator_technical_failure",
             "termination_context": {
                 "reason": "validator_technical_failure",
@@ -9172,6 +9175,9 @@ def test_schema_v8_migrates_to_v9_and_supports_not_validated_persistence_and_pdf
     assert updated["pdf_status"] == "generated"
     assert updated["submission_clearance"] == "blocked"
     assert updated["quality_warnings"]["termination_reason"] == "validator_technical_failure"
+    assert updated["quality_warnings"]["application_requirements"] == ["Provide the requested certificate."]
+    assert updated["quality_warnings"]["application_informational_warnings"] == ["No degree grade recorded."]
+    assert updated["quality_warnings"]["application_requirement_assessments"][0]["classification"] == "source_required_review"
     pdf_download = sqlite_store.get_cv_pdf_download("cv-not-validated-1")
     assert pdf_download is not None
     assert pdf_download["content"] == pdf

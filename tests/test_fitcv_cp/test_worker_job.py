@@ -6892,6 +6892,7 @@ def test_execute_manual_cv_generation_unranked_preserves_artifacts_and_handles_p
             "check_errors": [],
             "pdf_status": "accepted",
             "input_fingerprint": "wf-fp-1",
+            "application_requirements": ["No degree grade is recorded. Do not invent one."],
             "render_acceptance": {
                 "render_status": "pass",
                 "renderer_status": "rendered",
@@ -6933,6 +6934,12 @@ def test_execute_manual_cv_generation_unranked_preserves_artifacts_and_handles_p
         assert v1["generation_status"] == "generated"
         assert v1["pdf_status"] == "generated"
         assert v1["fit_classification"] is None
+        assert v1["submission_clearance"] == "eligible"
+        assert not v1["quality_warnings"]["application_requirements"]
+        assert v1["quality_warnings"]["application_informational_warnings"] == [
+            "No degree grade is recorded. Do not invent one.",
+        ]
+        assert v1["quality_warnings"]["application_requirement_assessments"][0]["classification"] == "informational"
         assert v1["manual_selection"]["selected"] is True
         assert v1["manual_selection"]["unranked"] is True
         assert v1["manual_selection"]["ai_score"] is None

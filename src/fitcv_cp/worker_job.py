@@ -1653,10 +1653,16 @@ def _execute_single_job_stage7(
         )
         from fitcv.screening_prerequisites import objective_prerequisite_confirmation_messages
 
-        application_requirements = list(dict.fromkeys([
-            *[item for item in generation.get("application_requirements") or [] if isinstance(item, str)],
-            *objective_prerequisite_confirmation_messages(job, profile),
-        ]))
+        from fitcv.application_clearance import assess_application_requirements, application_requirement_fields
+
+        assessments = assess_application_requirements(
+            job,
+            [item for key in ("application_requirements", "application_informational_warnings")
+             for item in generation.get(key) or [] if isinstance(item, str)],
+            objective_prerequisite_confirmation_messages(job, profile),
+        )
+        application_fields = application_requirement_fields(assessments)
+        application_requirements = application_fields["application_requirements"]
         review_state = _cv_review_state(
             fit_classification=persisted_fit_classification,
             generation_status=generation_status,
@@ -1670,7 +1676,7 @@ def _execute_single_job_stage7(
             else "blocked"
         )
         warnings = list(generation.get("warnings") or [])
-        warnings.extend(item for item in application_requirements if item not in warnings)
+        warnings.extend(item["message"] for item in assessments if item["message"] not in warnings)
         final_cv_evidence = build_final_cv_evidence_envelope(
             artifact_version_id=reserved_version_id,
             content_checksum=content_checksum,
@@ -1687,8 +1693,8 @@ def _execute_single_job_stage7(
             outcome=generation.get("outcome"),
             warnings=warnings,
         )
-        if application_requirements:
-            final_cv_evidence["application_requirements"] = application_requirements
+        if assessments:
+            final_cv_evidence.update(application_fields)
         if effective_manual_selection is not None:
             final_cv_evidence["manual_selection"] = {
                 **effective_manual_selection,

@@ -6668,15 +6668,21 @@ def run_pipeline(
             canonical_result = cast(dict[str, Any], generation_state.get("canonical_result") or {})
             from fitcv.screening_prerequisites import objective_prerequisite_confirmation_messages
 
+            from fitcv.application_clearance import assess_application_requirements, application_requirement_fields
+
             objective_requirements = objective_prerequisite_confirmation_messages(job, profile)
-            application_requirements = list(dict.fromkeys([
-                *[item for item in canonical_result.get("application_requirements") or [] if isinstance(item, str)],
-                *objective_requirements,
-            ]))
-            if application_requirements:
-                canonical_result["application_requirements"] = application_requirements
+            assessments = assess_application_requirements(
+                job,
+                [item for key in ("application_requirements", "application_informational_warnings")
+                 for item in canonical_result.get(key) or [] if isinstance(item, str)],
+                objective_requirements,
+            )
+            application_fields = application_requirement_fields(assessments)
+            application_requirements = application_fields["application_requirements"]
+            canonical_result.update(application_fields)
+            if assessments:
                 warnings = list(canonical_result.get("quality_warnings") or [])
-                warnings.extend(item for item in application_requirements if item not in warnings)
+                warnings.extend(item["message"] for item in assessments if item["message"] not in warnings)
                 canonical_result["quality_warnings"] = warnings
             cv_generation_input_fingerprint = str(
                 cv_generation_input_fingerprint
@@ -6740,9 +6746,9 @@ def run_pipeline(
                 original_outcome=canonical_status,
                 render_acceptance=render_acceptance,
             )
-            if application_requirements:
+            if assessments:
                 envelope = json.loads(str(version.get("quality_warnings_json") or "{}"))
-                envelope["application_requirements"] = application_requirements
+                envelope.update(application_fields)
                 version["quality_warnings_json"] = json.dumps(envelope, sort_keys=True)
             version["generation_status"] = (
                 "generated" if canonical_status == "accepted" else canonical_status
@@ -7180,6 +7186,14 @@ def run_pipeline(
                 "evidence_used": evidence_used,
                 "gap_summary": dict(gap or {}) if isinstance(gap, Mapping) else {},
                 "quality_warnings": warnings,
+                "application_requirements": (
+                    list(quality_warnings_raw.get("application_requirements") or [])
+                    if isinstance(quality_warnings_raw, Mapping) else []
+                ),
+                "application_informational_warnings": (
+                    list(quality_warnings_raw.get("application_informational_warnings") or [])
+                    if isinstance(quality_warnings_raw, Mapping) else []
+                ),
                 "pdf_status": pdf_status,
                 "pdf_error_code": pdf_error_code,
                 "pdf_error_message": pdf_error_message,

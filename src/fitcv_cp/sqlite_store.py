@@ -16523,6 +16523,9 @@ def _cv_projection(
             "revision_count",
             "revision_budget",
             "manual_selection",
+            "application_requirements",
+            "application_informational_warnings",
+            "application_requirement_assessments",
         ):
             if raw_quality_warnings.get(field) is not None:
                 quality_warnings[field] = raw_quality_warnings[field]
@@ -18229,6 +18232,9 @@ def attach_cv_pdf_retry(
                 "verdict",
                 "revision_count",
                 "revision_budget",
+                "application_requirements",
+                "application_informational_warnings",
+                "application_requirement_assessments",
             ):
                 if quality.get(field) is not None:
                     evidence[field] = quality[field]
