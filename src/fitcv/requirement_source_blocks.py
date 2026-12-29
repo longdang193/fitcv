@@ -144,8 +144,31 @@ _OTHER_HEADING = re.compile(
 )
 
 
-def unquoted_candidate_block_ids(source: str, clauses: list[dict]) -> list[str]:
-    """Report omitted lines in recognized requirements zones, without gating.
+_DISCOURSE_PREFIX = re.compile(r"(?:last but not least|lastly|finally|zu guter letzt|nicht zuletzt)\s*:", re.I)
+_MATERIAL_TEXT = re.compile(r"[\w+#]")
+
+
+def _incomplete_block(source: str, block: SourceBlock, ranges: list[tuple[int, int]], at: int) -> bool:
+    """Check uncovered gaps in an intersected block; formatting alone is not a gap."""
+    cursor = block.start
+    while at < len(ranges) and ranges[at][0] < block.end:
+        left, right = ranges[at]
+        if cursor < left:
+            gap = source[cursor:left]
+            if cursor == block.start:
+                gap = strip_source_bullet(gap)
+                if _DISCOURSE_PREFIX.fullmatch(gap) or _REQUIRED_HEADING.fullmatch(gap):
+                    gap = ""
+            if _MATERIAL_TEXT.search(gap):
+                return True
+        cursor = max(cursor, min(block.end, right))
+        at += 1
+    suffix = source[cursor:block.end].strip()
+    return bool(_MATERIAL_TEXT.search(suffix) and not _independent_optional_suffix(source[block.start:cursor], suffix))
+
+
+def unquoted_candidate_block_ids(source: str, clauses: list[dict], *, require_complete: bool = True) -> list[str]:
+    """Report omitted or incomplete lines in recognized requirements zones, without gating.
 
     A source block may be an unassessed clause or just layout/context. Keep the
     warning separate from mandatory facts and screening decisions. Unverified
@@ -159,6 +182,17 @@ def unquoted_candidate_block_ids(source: str, clauses: list[dict]) -> list[str]:
             and type(span.get("end")) is int and 0 <= span["start"] < span["end"] <= len(source)
             and source[span["start"]:span["end"]] == span.get("text"))
     )
+    if require_complete:
+        # Merge overlapping/adjacent verified witnesses before the block sweep.
+        # Each block is visited once, even when a parent and its leaves quote
+        # the same interval; uncovered words/connectors still trigger review.
+        covered: list[tuple[int, int]] = []
+        for left, right in ranges:
+            if covered and left <= covered[-1][1]:
+                covered[-1] = (covered[-1][0], max(covered[-1][1], right))
+            else:
+                covered.append((left, right))
+        ranges = covered
     active = False
     pending = []
     at = 0
@@ -175,14 +209,15 @@ def unquoted_candidate_block_ids(source: str, clauses: list[dict]) -> list[str]:
             continue
         while at < len(ranges) and ranges[at][1] <= block.start:
             at += 1
-        if at == len(ranges) or ranges[at][0] >= block.end:
+        if (at == len(ranges) or ranges[at][0] >= block.end
+                or require_complete and _incomplete_block(source, block, ranges, at)):
             pending.append(block.block_id)
     return pending
 
 
 # Explicit, persisted opt-in mode. Legacy enrichment remains compatible.
 SOURCE_ATTESTED_SKILL_MODE = "source_attested_projection_v1"
-SOURCE_ATTESTED_SCOPE_REVISION = "scope_v2"
+SOURCE_ATTESTED_SCOPE_REVISION = "scope_v3"
 
 
 def source_attested_skill_mode(job) -> bool:

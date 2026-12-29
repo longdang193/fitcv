@@ -1887,7 +1887,7 @@ def _attach_mandatory_clause_spans(
         record["source_spans"] = spans
         record["source_grounding"] = "verified" if any(span["start"] is not None for span in spans) else "unverified"
         attached.append(record)
-    _validate_grounded_clause_graph(attached, source, supplied_span_ids)
+    _validate_grounded_clause_graph(attached, source, supplied_span_ids, source_attested=source_attested)
     for record in attached:
         # The provider need not manufacture stable identifiers for standalone
         # source-backed facts. Missing IDs otherwise prevent the typed routes
@@ -1949,6 +1949,7 @@ def _source_compound_operator(source: str, spans: list[tuple[int, int]]) -> str 
 
 def _validate_grounded_clause_graph(
     clauses: list[dict[str, Any]], source: str, supplied_span_ids: set[int],
+    *, source_attested: bool = False,
 ) -> None:
     """Reject an invalid connected group without promoting its children to standalone facts."""
     grouped: dict[str, list[dict[str, Any]]] = {}
@@ -2053,6 +2054,7 @@ def _validate_grounded_clause_graph(
         if not grounded:
             invalid.add(node)
 
+    attested_parent_bounds: dict[str, tuple[int, int]] = {}
     for node, child_ids in edges.items():
         if node in invalid or any(child in invalid for child in child_ids):
             continue
@@ -2063,7 +2065,7 @@ def _validate_grounded_clause_graph(
             if parent_bounds is None:
                 continue
             left, right = parent_bounds
-            if (node not in referenced and parent_span.get("source_block_id")
+            if (node not in referenced and (source_attested or parent_span.get("source_block_id"))
                     and not complete_group_scope(source, left, right)):
                 observed.add(None)
                 continue
@@ -2076,7 +2078,11 @@ def _validate_grounded_clause_graph(
                 for child in child_ids
             ]
             if all(len(matches) == 1 for matches in child_spans):
-                observed.add(_source_compound_operator(source, [next(iter(matches)) for matches in child_spans]))
+                operator = _source_compound_operator(source, [next(iter(matches)) for matches in child_spans])
+                observed.add(operator)
+                if source_attested and operator == parent["compound_operator"]:
+                    # Keep a deterministic exact witness, not provider-supplied parent wording.
+                    attested_parent_bounds[node] = min((left, right), attested_parent_bounds.get(node, (left, right)))
             elif all(child_spans):
                 observed.add(None)
         if observed != {parent["compound_operator"]}:
@@ -2094,6 +2100,11 @@ def _validate_grounded_clause_graph(
             clause["occurrence_id"] = occurrence_id
             if occurrence_id in invalid:
                 clause["source_grounding"] = "unverified"
+            elif occurrence_id in attested_parent_bounds:
+                # Only canonicalize after the whole connected graph has passed validation.
+                left, right = attested_parent_bounds[occurrence_id]
+                clause["value"] = source[left:right]
+                clause["normalized_value"] = comparison_key(clause["value"])
 
 
 def _apply_structured_normalization(
@@ -2945,7 +2956,7 @@ def merge_scraped_and_enriched(
     merged["mapping_suggestions"] = [suggestion for suggestion in merged["mapping_suggestions"] if isinstance(suggestion, Mapping) and comparison_key(suggestion.get("alias", "")) in valid_skill_aliases]
     merged["enrichment_diagnostics"] = _enrichment_coverage_diagnostics(
         source_description, mandatory_clauses,
-        source_attested=get_enrich_extraction_prompt_id(cfg) == SOURCE_ATTESTED_PROMPT_ID,
+        source_attested=source_attested,
     )
     return merged
 
@@ -2963,7 +2974,7 @@ def _enrichment_coverage_diagnostics(
         for clause in clauses
     )
     if fresh:
-        gaps = unquoted_candidate_block_ids(description, clauses)
+        gaps = unquoted_candidate_block_ids(description, clauses, require_complete=source_attested)
         if gaps:
             return [f"coverage_warning:unquoted_candidate_blocks:{','.join(gaps)}"]
     if any(clause.get("required") is True for clause in clauses):

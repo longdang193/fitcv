@@ -1515,9 +1515,9 @@ def build_ranking_job_input(
     fresh_source = any(row.get("scope_kind") or any(span.get("source_block_id") for span in row.get("source_spans", [])
                                                    if isinstance(span, dict)) for row in raw_clauses)
     review_source = str(job.get("description_cleaned") or job.get("description") or raw_jd_text)
-    if fresh_source or any(str(w).startswith("coverage_warning:unquoted_candidate_blocks:")
+    if source_attested or fresh_source or any(str(w).startswith("coverage_warning:unquoted_candidate_blocks:")
                            for w in job.get("enrichment_diagnostics") or []):
-        block_ids = unquoted_candidate_block_ids(review_source, raw_clauses)
+        block_ids = unquoted_candidate_block_ids(review_source, raw_clauses, require_complete=source_attested)
     else:
         block_ids = []
     if job.get("shortlist_extraction_confidence") == "uncertain" or block_ids:
