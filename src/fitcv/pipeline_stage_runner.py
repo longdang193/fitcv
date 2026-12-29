@@ -20,6 +20,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import re
 from copy import deepcopy
 from types import SimpleNamespace
 from typing import Any, Callable, Iterable, Mapping
@@ -218,7 +219,7 @@ def _shortlist_assessment_policy(config: Mapping[str, Any]) -> tuple[dict[str, A
     else:
         policy_fingerprint = compile_semantic_policy(settings)["policy_fingerprint"]
     return {
-        "assessment_version": "per_evidence_v12",
+        "assessment_version": "per_evidence_v13",
         "strategy": resolve_retrieval_strategy(settings),
         "top_k": 3,
         "experience_evidence_mode": resolve_experience_evidence_mode(settings),
@@ -594,6 +595,53 @@ def _execute_requirement_aware_shortlist_stage(
                 rows.append(row)
         return rows
 
+    # Match only complete, unqualified enrollment statements on verified
+    # education leaves. The source span must independently say the same thing.
+    enrollment_pattern = re.compile(
+        r"(?:currently enrolled (?:university student|at a university)|"
+        r"(?:currently )?enrolled university student|"
+        r"(?:eingeschriebene:r|eingeschriebener|eingeschriebene|immatrikulierter|immatrikulierte:r|immatrikulierte) "
+        r"(?:student:in|studentin|student)|"
+        r"(?:aktuell )?an einer (?:hochschule|universit\u00e4t) (?:immatrikuliert|eingeschrieben)(?: sein)?|"
+        r"(?:aktuelle )?immatrikulation an einer (?:hochschule|universit\u00e4t))",
+        re.IGNORECASE,
+    )
+
+    def simple_enrollment_statement(value: Any) -> bool:
+        text = " ".join(str(value or "").split()).casefold().rstrip(".")
+        text = re.sub(r"^(?:du bist|sie sind|you are) ", "", text)
+        text = re.sub(r" \(m/w/d\)$", "", text)
+        return bool(enrollment_pattern.fullmatch(text))
+
+    def enrollment_assessment_rows(job: Mapping[str, Any], allowed_occurrence_ids: set[str] | None) -> list[dict[str, Any]]:
+        active_evidence = [item for item in evidence_projection.get("items") or []
+                           if isinstance(item, Mapping) and item.get("kind") == "education_enrollment"
+                           and item.get("content_hash") and item.get("source_refs")]
+        if not active_evidence:
+            return []
+        clauses = {str(c.get("occurrence_id") or ""): c for c in job.get("mandatory_clauses") or [] if isinstance(c, Mapping)}
+        children = {str(child) for c in clauses.values() for child in c.get("child_occurrence_ids") or []}
+        rows = []
+        for occurrence in build_requirement_occurrences(job):
+            c = clauses.get(occurrence.occurrence_id)
+            if (not c or c.get("clause_type") != "education" or c.get("source_grounding") != "verified"
+                or occurrence.category != "required" or not occurrence.required or occurrence.qualifiers
+                or occurrence.child_occurrence_ids or occurrence.occurrence_id in children
+                or c.get("compound_child") or not simple_enrollment_statement(occurrence.source_wording)
+                or (allowed_occurrence_ids is not None and occurrence.occurrence_id not in allowed_occurrence_ids)):
+                continue
+            spans = c.get("source_spans") or []
+            if not spans or not all(isinstance(s, Mapping) and s.get("source_field") == "description"
+                       and isinstance(s.get("start"), int) and isinstance(s.get("end"), int)
+                       and s["end"] > s["start"] and simple_enrollment_statement(s.get("text")) for s in spans):
+                continue
+            for item in active_evidence:
+                rows.append({"occurrence_id": occurrence.occurrence_id, "requirement_id": occurrence.occurrence_id,
+                    "support_status": "supported", "qualifier_status": "verified", "evidence_id": item["evidence_id"],
+                    "reviewed": True, "provenance_grade": 2, "evidence_role": "education_enrollment",
+                    "content_hash": item["content_hash"], "projection_version": item["projection_version"]})
+        return rows
+
     def assessment_rows_from_bundle(
         bundle: Mapping[str, Any],
         *,
@@ -608,6 +656,7 @@ def _execute_requirement_aware_shortlist_stage(
         rows = assessment_rows(
             items, allowed_occurrence_ids=allowed_occurrence_ids, scoped_descriptors=scoped_skill_descriptors(job)
         )
+        rows.extend(enrollment_assessment_rows(job, allowed_occurrence_ids))
         # Assess optional skills separately from the required-skill retrieval
         # channels, so preference evidence never becomes mandatory support.
         identity = str(job.get("canonical_job_identity") or job.get("job_url") or job.get("source_job_id") or "").strip()

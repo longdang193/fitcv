@@ -139,11 +139,18 @@ def test_uniform_projection_walks_every_evidence_section_once() -> None:
         "certifications",
         "volunteering",
     }
-    assert len(projected) == sum(
-        len(parent.get("evidence") or [])
+    nested_ids = {
+        item["id"]
         for section in ("experiences", "education", "projects", "achievements", "certifications", "volunteering")
         for parent in profile[section]
-    )
+        for item in parent.get("evidence") or []
+    }
+    projected_ids = [item["evidence_id"] for item in projected]
+    assert len(projected_ids) == len(set(projected_ids))
+    assert nested_ids.issubset(projected_ids)
+    derived = [item for item in projected if item["evidence_id"] not in nested_ids]
+    assert len(derived) == 1 and derived[0]["kind"] == "education_enrollment"
+    assert derived[0]["source_ref"] == "education/" + profile["education"][0]["id"]
     sql = next(item for item in projected if item["evidence_id"] == "ev_exp_reporting_automation")
     assert sql["skills"] == ["Python", "SQL"]
     assert "Unsupported skill" not in sql["skills"]

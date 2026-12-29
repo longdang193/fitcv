@@ -1769,6 +1769,34 @@ def project_candidate_evidence(profile: dict[str, Any]) -> list[dict[str, Any]]:
                 or parent.get("organization")
                 or parent.get("context")
             )
+            # A canonical parent record can attest active study independently of
+            # any course or thesis. Only explicitly ongoing university degree
+            # records with uploaded-source references qualify; no inferred dates.
+            if section == "education" and parent.get("end") == "Present" and parent.get("start") and organization:
+                uploaded_ids = {str(doc.get("id") or "") for doc in canonical.get("source_documents") or []
+                                if isinstance(doc, dict) and doc.get("origin") == "uploaded"}
+                refs = [ref for ref in parent.get("source_refs") or []
+                        if isinstance(ref, dict) and str(ref.get("document_id") or "") in uploaded_ids]
+                degree = _normalize_optional_text(parent.get("degree"))
+                is_university = re.search(r"\b(?:university|universität|hochschule)\b", organization, re.IGNORECASE)
+                is_degree = re.fullmatch(r"(?:master|bachelor)(?:[’']s)?(?: degree| of [\w &-]+)?|[mb]\.?\s*(?:sc|a|eng)\.?", degree, re.IGNORECASE)
+                if refs and is_university and is_degree:
+                    status_text = f"Ongoing university study: {degree_title} at {organization} ({parent['start']} – Present)."
+                    enrollment_item = {
+                        "schema_version": EVIDENCE_PROJECTION_SCHEMA_VERSION,
+                        "evidence_id": _build_evidence_id("education_parent_enrollment", parent_id),
+                        "kind": "education_enrollment", "title": "Ongoing university study",
+                        "text": status_text, "source_section": section,
+                        "parent_id": parent_id, "parent_title": parent_title or None, "organization": organization,
+                        "location": _normalize_optional_text(parent.get("location")) or None,
+                        "start": parent["start"], "end": parent["end"], "role_family": None,
+                        "domain_tags": [], "responsibility_themes": [], "skills": [], "source_refs": copy.deepcopy(refs),
+                        "scoring_context": status_text, "evidence_type": "candidate_evidence",
+                        "name": "Ongoing university study", "business_value": status_text, "score": 0.0,
+                        "source_ref": f"{section}/{parent_id}", "role": parent_title, "company": organization,
+                    }
+                    enrollment_item["support_fragments"] = []
+                    projected.append(enrollment_item)
             for evidence in parent.get("evidence") or []:
                 evidence_id = str(evidence["id"])
                 skills = sorted(set(linked_claims["skills"].get(evidence_id, [])), key=str.casefold)

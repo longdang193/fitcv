@@ -138,3 +138,44 @@ def test_query_vectors_reused_without_repeated_embedding_cache_lookup(monkeypatc
         assert evidence._semantic_similarity(job_texts=["SQL"], item_text="proof", config={}, model_name="mock", runtime_state=state) == 1.0
     assert calls.count(("job", "SQL")) == 1
     assert state["job_embedding_reused_count"] == 9
+
+
+def test_active_university_enrollment_has_parent_provenance_and_no_scope_guessing():
+    profile = _profile()
+    projected = evidence.project_candidate_evidence(profile)
+    status = next(item for item in projected if item.get("kind") == "education_enrollment")
+    parent = profile["education"][0]
+    assert status["source_ref"] == "education/" + parent["id"]
+    assert status["source_refs"] == parent["source_refs"]
+    assert status["evidence_id"] not in {row["id"] for row in parent["evidence"]}
+    assert status["content_hash"] and status["end"] == "Present"
+    def job(wording, source=None, **kw):
+        c = dict(clause_id="enrollment-source", occurrence_id="enroll", value=wording, clause_type="education",
+                 required=True, source_grounding="verified", source_spans=[{"source_field": "description", "start": 0,
+                 "end": len(source or wording), "text": source or wording}])
+        c.update(kw)
+        return _job("source-" + wording, "Data internship", [c])
+    cases = [job("Currently enrolled university student"),
+             job("Eingeschriebene:r Student:in", "Du bist eingeschriebene:r Student:in"),
+             job("Currently enrolled university student", "You are currently enrolled university student in engineering"),
+             job("Currently enrolled university student", qualifiers={"minimum_semester": 3}),
+             job("Currently enrolled PhD student"), job("Completed master's degree"),
+             job("Currently enrolled in a specific discipline"), job("Currently enrolled university student", source_grounding="unverified")]
+    for i, case in enumerate(cases):
+        case["job_url"] = f"enroll-{i}"
+    admitted, _ = _run(profile, cases)
+    by_url = {row["job_url"]: row for row in admitted}
+    for i, case in enumerate(cases):
+        coverage = by_url[case["job_url"]]["coverage"]["states"]
+        if i < 2:
+            assert coverage[0]["state"] == "S"
+            assert coverage[0]["evidence_ids"] == [status["evidence_id"]]
+            record = by_url[case["job_url"]]
+            manifest = record["clause_coverage"]["evidence_manifest"]
+            assert manifest["integrity_complete"]
+            validate_evidence_manifest(manifest, record["stage5_evidence"])
+        else:
+            assert not any(row["state"] == "S" for row in coverage)
+    inactive = deepcopy(profile)
+    inactive["education"][0]["end"] = "2025-01"
+    assert not any(item.get("kind") == "education_enrollment" for item in evidence.project_candidate_evidence(inactive))
