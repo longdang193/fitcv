@@ -14653,7 +14653,7 @@ def test_admin_stop_queued_run_returns_json():
     @proves run_lifecycle_controls.cancel-queued-runs-directly-from-the-queue-via-rq
     """
     run = _make_run_mock(status="queued")
-    with patch("fitcv_cp.app.get_run", return_value=run), \
+    with patch("fitcv_cp.app.get_run_metadata", return_value=run), \
          patch("fitcv_cp.app.cancel_queued_run", return_value=True), \
          patch("fitcv_cp.app.request_run_cancel") as mock_request_cancel, \
          patch("fitcv_cp.app.append_event") as mock_append_event:
@@ -14697,7 +14697,7 @@ def test_admin_stop_claimed_run_falls_back_to_cancelling() -> None:
 
 def test_admin_stop_succeeded_run_returns_409():
     run = _make_run_mock(status="succeeded")
-    with patch("fitcv_cp.app.get_run", return_value=run):
+    with patch("fitcv_cp.app.get_run_metadata", return_value=run):
         resp = TestClient(_app()).post("/admin/runs/run-lifecycle-1/stop")
     assert resp.status_code == 409
 
