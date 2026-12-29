@@ -9705,6 +9705,18 @@ def get_run(run_id: str, *_compat_args: Any, **_compat_kwargs: Any) -> Optional[
     return _normalized_run_from_row(row) if row is not None else None
 
 
+def get_run_metadata(run_id: str, *, database_path: Path | None = None) -> PipelineRun | None:
+    """Hydrate lifecycle metadata without decoding or validating the checkpoint payload."""
+    path = database_path or Path(_local_sqlite_path())
+    if not path.exists():
+        return None
+    with _sqlite_connection(path, read_only=True) as conn:
+        conn.row_factory = sqlite3.Row
+        _require_control_plane_schema(conn)
+        row = conn.execute("SELECT * FROM pipeline_runs WHERE run_id = ?", (run_id,)).fetchone()
+    return _normalized_run_from_row(row, include_checkpoint=False) if row is not None else None
+
+
 def get_run_cancellation_state(run_id: str) -> dict[str, Any] | None:
     """Read only the persisted cancel request used by the worker poll loop."""
     path = Path(_local_sqlite_path())
@@ -9835,7 +9847,7 @@ def list_active_run_ids(*, include_archived: bool = False, limit: int = 500) -> 
 
 
 def list_actionable_runs(*, database_path: Path | None = None) -> list[PipelineRun]:
-    """Hydrate active runs directly, independent of terminal history volume."""
+    """Hydrate active lifecycle metadata without validating restart payloads."""
     path = database_path or Path(_local_sqlite_path())
     if not path.exists():
         return []
@@ -9852,7 +9864,7 @@ def list_actionable_runs(*, database_path: Path | None = None) -> list[PipelineR
             f"WHERE archived_at IS NULL AND backend_status IN {_ACTIVE_RUN_STATUS_SQL} "
             "ORDER BY created_at, run_id"
         ).fetchall()
-    return [run for row in rows if (run := _normalized_run_from_row(row)) is not None]
+    return [run for row in rows if (run := _normalized_run_from_row(row, include_checkpoint=False)) is not None]
 
 
 def list_runs(

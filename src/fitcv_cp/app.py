@@ -451,6 +451,10 @@ def get_run(run_id: str, *_compat_args: Any, **_compat_kwargs: Any) -> PipelineR
     return _resolve_run_store().get_run(run_id)
 
 
+def get_run_metadata(run_id: str) -> PipelineRun | None:
+    return _resolve_run_store().get_run_metadata(run_id)
+
+
 def list_runs(
     *_compat_args: Any,
     limit: int = 50,
@@ -8715,7 +8719,7 @@ def create_app(
                     ),
                     client=client,
                 )
-                return get_run(run.run_id, client=client) or run
+                return get_run_metadata(run.run_id) or run
         queue_job_id = str(getattr(run, "queue_job_id", "") or "").strip()
         if not queue_job_id:
             return run
@@ -8746,7 +8750,7 @@ def create_app(
                     ),
                     client=client,
                 )
-                return get_run(run.run_id, client=client) or run
+                return get_run_metadata(run.run_id) or run
             if rq_status == "missing" and queue_job_id.startswith("inline-"):
                 # Inline queue state is process-local memory; another process may
                 # legitimately report "missing" while the run continues elsewhere.
@@ -8773,7 +8777,7 @@ def create_app(
                 ),
                 client=client,
             )
-            return get_run(run.run_id, client=client) or run
+            return get_run_metadata(run.run_id) or run
         except Exception:
             return run
 
@@ -8815,7 +8819,7 @@ def create_app(
                 ),
                 client=client,
             )
-            return get_run(run.run_id, client=client) or run
+            return get_run_metadata(run.run_id) or run
         if rq_status in {"finished", "failed", "stopped", "canceled", "cancelled"}:
             update_run_status(
                 run.run_id,
@@ -8838,7 +8842,7 @@ def create_app(
                 ),
                 client=client,
             )
-            return get_run(run.run_id, client=client) or run
+            return get_run_metadata(run.run_id) or run
         if rq_status == "missing" and queue_job_id.startswith("inline-"):
             return run
         return run
@@ -12309,7 +12313,7 @@ def create_app(
     @app.post("/runs/{run_id}/reconcile")
     def reconcile_run(run_id: str) -> dict[str, Any]:
         store = _resolve_run_store()
-        run = store.get_run(run_id)
+        run = store.get_run_metadata(run_id)
         if run is None:
             raise ApiError(404, "run_not_found", "Run not found.", action="Return to Runs.")
         now = datetime.datetime.now(datetime.timezone.utc)
@@ -12334,7 +12338,7 @@ def create_app(
                 from fitcv_cp.reconciler import reconcile_abandoned_attempts
 
                 reconcile_abandoned_attempts(store, now=now)
-                run = store.get_run(run_id) or run
+                run = store.get_run_metadata(run_id) or run
                 _reconcile_orphaned_run(run)
                 reconciliation = "checked"
         detail = store.get_run_detail(run_id)
@@ -12538,7 +12542,7 @@ def create_app(
     @app.post("/runs/{run_id}/actions/cancel")
     def cancel_canonical_run(run_id: str) -> dict[str, Any]:
         store = _resolve_run_store()
-        run = store.get_run(run_id)
+        run = store.get_run_metadata(run_id)
         if run is None:
             raise ApiError(404, "run_not_found", "Run not found.", action="Refresh Runs.")
         if not can_cancel_run(run):
@@ -12560,7 +12564,7 @@ def create_app(
     @app.post("/runs/{run_id}/actions/archive")
     def archive_canonical_run(run_id: str) -> dict[str, Any]:
         store = _resolve_run_store()
-        run = store.get_run(run_id)
+        run = store.get_run_metadata(run_id)
         if run is None:
             raise ApiError(404, "run_not_found", "Run not found.", action="Refresh Runs.")
         if run.archived_at is not None:
@@ -12578,7 +12582,7 @@ def create_app(
     @app.post("/runs/{run_id}/actions/unarchive")
     def unarchive_canonical_run(run_id: str) -> dict[str, Any]:
         store = _resolve_run_store()
-        run = store.get_run(run_id)
+        run = store.get_run_metadata(run_id)
         if run is None:
             raise ApiError(404, "run_not_found", "Run not found.", action="Refresh Runs.")
         if run.archived_at is None:
@@ -15411,7 +15415,7 @@ def create_app(
     @app.post("/admin/runs/{run_id}/stop")
     def admin_stop_run(run_id: str) -> dict:
         """Stop a cancellable run. Returns JSON for fetch() callers."""
-        run = get_run(run_id, client=client)
+        run = get_run_metadata(run_id)
         if run is None:
             raise HTTPException(status_code=404, detail="Run not found")
         if not can_cancel_run(run):
@@ -15518,7 +15522,7 @@ def create_app(
         processed_run_ids: list[str] = []
         skipped_items: list[dict[str, str]] = []
         for run_id in payload.run_ids:
-            run = get_run(run_id, client=client)
+            run = get_run_metadata(run_id)
             if run is None:
                 skipped_items.append({"run_id": run_id, "reason": "not_found"})
                 continue
@@ -15594,7 +15598,7 @@ def create_app(
         processed_run_ids: list[str] = []
         skipped_items: list[dict[str, str]] = []
         for run_id in payload.run_ids:
-            run = get_run(run_id, client=client)
+            run = get_run_metadata(run_id)
             if run is None:
                 skipped_items.append({"run_id": run_id, "reason": "not_found"})
                 continue
@@ -15638,7 +15642,7 @@ def create_app(
         processed_run_ids: list[str] = []
         skipped_items: list[dict[str, str]] = []
         for run_id in payload.run_ids:
-            run = get_run(run_id, client=client)
+            run = get_run_metadata(run_id)
             if run is None:
                 skipped_items.append({"run_id": run_id, "reason": "not_found"})
                 continue
@@ -15970,7 +15974,7 @@ def create_app(
     @app.post("/admin/runs/{run_id}/archive")
     def admin_archive_run(run_id: str) -> dict:
         """Archive a terminal run. Returns JSON for fetch() callers."""
-        run = get_run(run_id, client=client)
+        run = get_run_metadata(run_id)
         if run is None:
             raise HTTPException(status_code=404, detail="Run not found")
         if not can_archive_run(run):
@@ -15992,7 +15996,7 @@ def create_app(
     @app.post("/admin/runs/{run_id}/repair-cancellation")
     def admin_repair_cancellation(run_id: str) -> dict:
         """Repair a stale cancelling run that never actually started."""
-        run = get_run(run_id, client=client)
+        run = get_run_metadata(run_id)
         if run is None:
             raise HTTPException(status_code=404, detail="Run not found")
         if not is_stale_cancelling(run):
@@ -16023,7 +16027,7 @@ def create_app(
     @app.post("/admin/runs/{run_id}/unarchive")
     def admin_unarchive_run(run_id: str) -> dict:
         """Unarchive a run, returning it to the active list. Returns JSON for fetch() callers."""
-        run = get_run(run_id, client=client)
+        run = get_run_metadata(run_id)
         if run is None:
             raise HTTPException(status_code=404, detail="Run not found")
         if not can_unarchive_run(run):

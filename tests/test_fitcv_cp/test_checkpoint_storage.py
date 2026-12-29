@@ -101,7 +101,7 @@ def test_mixed_old_new_rows_every_public_resume_read_and_write_path(tmp_path, mo
     assert _stored(path, old.run_id) == raw
     assert _stored(path, new.run_id).startswith(storage._PREFIX)
     assert sqlite_store.get_run(new.run_id).checkpoint_payload_json == raw
-    assert {run.run_id: run.checkpoint_payload_json for run in sqlite_store.list_actionable_runs()} == {old.run_id: raw, new.run_id: raw}
+    assert {run.run_id: run.checkpoint_payload_json for run in sqlite_store.list_actionable_runs()} == {old.run_id: None, new.run_id: None}
     assert {run.run_id: run.checkpoint_payload_json for run in sqlite_store.list_runs()} == {old.run_id: raw, new.run_id: raw}
     for run in sqlite_store.list_runs(include_compatibility=False):
         assert run.checkpoint_payload_json is None
@@ -224,3 +224,84 @@ def test_actual_stage_replay_bootstrap_and_resume_digest_match_plain_checkpoint(
     plain = _prepare_stage_replay_bootstrap(**kwargs)
     assert compressed["checkpoint_payload"] == plain["checkpoint_payload"]
     assert compressed["replay_context"] == plain["replay_context"]
+
+
+def test_corrupt_checkpoint_does_not_block_reconciliation_or_real_lifecycle_routes(tmp_path, monkeypatch):
+    from fastapi.testclient import TestClient
+    from fitcv_cp.app import create_app
+    from fitcv_cp.reconciler import reconcile_abandoned_attempts
+
+    path = _configure_db(tmp_path, monkeypatch)
+    raw = _large_checkpoint()
+    run_ids = ("a-corrupt", "b-corrupt-admin", "c-corrupt-bulk", "z-healthy")
+    for run_id in run_ids:
+        run = _make_run(run_id, status=RunStatus.RUNNING)
+        run.checkpoint_payload_json = raw
+        sqlite_store.insert_run(run)
+    bad = _stored(path, run_ids[0]) + "invalid"
+    with sqlite3.connect(path) as conn:
+        conn.executemany("UPDATE pipeline_runs SET compatibility_json=json_set(compatibility_json, '$.checkpoint_payload_json', ?) WHERE run_id=?", [(bad, run_id) for run_id in run_ids[:-1]])
+    app = create_app(redis_url="redis://localhost:6379/0")
+    client = TestClient(app)
+    with monkeypatch.context() as m:
+        def unexpected(*args, **kwargs):
+            pytest.fail("lifecycle metadata must not attempt checkpoint decoding")
+        m.setattr(sqlite_store, "decode_checkpoint_from_storage", unexpected)
+        m.setattr(sqlite_store, "encode_checkpoint_for_storage", unexpected)
+        assert [run.run_id for run in sqlite_store.list_actionable_runs()] == list(run_ids)
+        summary = reconcile_abandoned_attempts(app.state.run_store)
+        assert summary.scanned_runs == 4
+        # No run has a worker attempt, so no queue/provider operation is needed.
+        assert client.get("/runs/a-corrupt").status_code == 200
+        assert client.post("/runs/a-corrupt/reconcile").status_code == 200
+        # The reconcile route may terminalize an orphaned old run. Reset its status
+        # without touching the corrupt checkpoint before checking cancellation.
+        sqlite_store.update_run_status("a-corrupt", RunStatus.RUNNING)
+        assert client.post("/runs/a-corrupt/actions/cancel").status_code == 200
+        assert client.post("/admin/runs/b-corrupt-admin/stop").status_code == 200
+        assert client.post("/admin/runs/bulk/cancel", json={"run_ids": ["c-corrupt-bulk", "z-healthy"]}, headers={"Idempotency-Key": "cancel-bulk"}).status_code == 200
+        for run_id in run_ids[:-1]:
+            sqlite_store.update_run_status(run_id, RunStatus.CANCELLED)
+        assert client.post("/runs/a-corrupt/actions/archive").status_code == 200
+        assert client.post("/runs/a-corrupt/actions/unarchive").status_code == 200
+        assert client.post("/admin/runs/b-corrupt-admin/archive").status_code == 200
+        assert client.post("/admin/runs/b-corrupt-admin/unarchive").status_code == 200
+        assert client.post("/admin/runs/bulk/archive", json={"run_ids": ["c-corrupt-bulk"]}, headers={"Idempotency-Key": "archive-bulk"}).status_code == 200
+        assert client.post("/admin/runs/bulk/unarchive", json={"run_ids": ["c-corrupt-bulk"]}, headers={"Idempotency-Key": "unarchive-bulk"}).status_code == 200
+    for run_id in run_ids[:-1]:
+        assert _stored(path, run_id) == bad
+        with pytest.raises(storage.CheckpointStorageError):
+            sqlite_store.get_run(run_id)
+    assert sqlite_store.get_run("z-healthy").checkpoint_payload_json == raw
+
+
+def test_worker_rejects_corrupt_envelope_before_any_pipeline_execution(tmp_path, monkeypatch):
+    from fitcv_cp import worker_job
+    from fitcv_cp.backend_runtime import set_backend_runtime
+    from fitcv_cp.retry_policy import classify_exception_for_retry
+    from fitcv_cp.store import ControlPlaneStore
+    from fitcv_cp.reconciler import reconcile_abandoned_attempts
+
+    set_backend_runtime(None)
+    path = _configure_db(tmp_path, monkeypatch)
+    run = _make_run("corrupt-worker", status=RunStatus.QUEUED)
+    run.checkpoint_payload_json = _large_checkpoint()
+    sqlite_store.insert_run(run)
+    bad = _stored(path, run.run_id) + "invalid"
+    with sqlite3.connect(path) as conn:
+        conn.execute("UPDATE pipeline_runs SET compatibility_json=json_set(compatibility_json, '$.checkpoint_payload_json', ?) WHERE run_id=?", (bad, run.run_id))
+    def unexpected(*args, **kwargs):
+        pytest.fail("a corrupt checkpoint must not restart the pipeline")
+    monkeypatch.setattr(worker_job, "run_pipeline", unexpected)
+    monkeypatch.setattr(worker_job, "load_dotenv_defaults", lambda: None)
+    monkeypatch.setattr(worker_job, "resolve_candidate_profile_path", lambda **kwargs: tmp_path / "candidate-profile.yaml")
+    try:
+        with pytest.raises(storage.CheckpointStorageError) as raised:
+            sqlite_store.get_run(run.run_id)
+        assert classify_exception_for_retry(raised.value).classification == "permanent"
+        worker_job.execute_pipeline_run(run.run_id, run.jobs_path, run.config_path)
+        assert sqlite_store.get_run_summary(run.run_id)["backend_status"] == "failed"
+        assert _stored(path, run.run_id) == bad
+        assert reconcile_abandoned_attempts(ControlPlaneStore()).scanned_runs == 0
+    finally:
+        set_backend_runtime(None)

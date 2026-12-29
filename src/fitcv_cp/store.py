@@ -129,6 +129,8 @@ class RunStore(Protocol):
         orchestration_run_id: str | None,
     ) -> dict[str, str]: ...
     def get_run(self, run_id: str) -> PipelineRun | None: ...
+
+    def get_run_metadata(self, run_id: str) -> PipelineRun | None: ...
     def list_runs(
         self,
         *,
@@ -1014,6 +1016,12 @@ class ControlPlaneStore:
             sqlite_store.get_run,
             run_id,
         )
+
+    def get_run_metadata(self, run_id: str) -> PipelineRun | None:
+        # Preserve custom store bindings; only SQLite has the encoded payload.
+        if self.get_run_fn is not None and self.get_run_fn is not sqlite_store.get_run:
+            return self.get_run(run_id)
+        return sqlite_store.get_run_metadata(run_id)
 
     def list_runs(
         self,

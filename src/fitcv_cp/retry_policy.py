@@ -254,6 +254,11 @@ _PERMANENT_HTTP_STATUS_CODES = {400, 401, 403, 404, 409, 422}
 
 
 def classify_exception_for_retry(exc: BaseException) -> RetryClassification:
+    from fitcv_cp.checkpoint_storage import CheckpointStorageError
+
+    if isinstance(exc, CheckpointStorageError):
+        return RetryClassification("permanent", "checkpoint_integrity")
+
     if isinstance(exc, KeyboardInterrupt):
         return RetryClassification("canceled", "keyboard_interrupt")
 

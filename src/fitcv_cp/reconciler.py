@@ -114,7 +114,7 @@ def _commit_run_queued_state(
 ) -> bool:
     db_path = _sqlite_path_for_store(store)
     if db_path is not None:
-        fresh_run = sqlite_store.get_run(run.run_id, database_path=db_path)
+        fresh_run = sqlite_store.get_run_metadata(run.run_id, database_path=db_path)
         if fresh_run is None or getattr(fresh_run, "cancel_requested_at", None) is not None:
             return False
         run = fresh_run
@@ -509,7 +509,7 @@ def _requeue_run(
 ) -> str:
     db_path = _sqlite_path_for_store(store)
     if db_path is not None:
-        fresh_run = sqlite_store.get_run(run.run_id, database_path=db_path)
+        fresh_run = sqlite_store.get_run_metadata(run.run_id, database_path=db_path)
         if fresh_run is None or getattr(fresh_run, "cancel_requested_at", None) is not None:
             return "rejected"
         run = fresh_run
@@ -947,7 +947,7 @@ def reconcile_abandoned_attempts(
             if retryable:
                 retry_run = run
                 if latest_attempt.get("source") == "sqlite":
-                    retry_run = sqlite_store.get_run(run.run_id, database_path=db_path) or run
+                    retry_run = sqlite_store.get_run_metadata(run.run_id, database_path=db_path) or run
                 publication = _requeue_run(
                     store,
                     retry_run,
