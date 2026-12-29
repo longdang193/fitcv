@@ -51,6 +51,16 @@ class CvWorkflowTechnicalError(RuntimeError):
     pass
 
 
+class CvProofPacketTooLarge(CvWorkflowTechnicalError):
+    def __init__(self, prompt_id: str, prompt_bytes: int, limit_bytes: int):
+        super().__init__(f"{prompt_id}:proof_packet_too_large")
+        self.facts = {
+            "prompt_id": prompt_id,
+            "prompt_bytes": prompt_bytes,
+            "limit_bytes": limit_bytes,
+        }
+
+
 def _has_usable_cv_content(markdown: str) -> bool:
     return bool(re.sub(r"<!--.*?(?:-->|$)", "", markdown, flags=re.DOTALL).strip())
 
@@ -215,8 +225,9 @@ def _invoke_agent(
     else:
         instructions = "Return only the requested Markdown artifact."
     rendered = render_prompt(prompt_id, values)
-    if len(rendered.text.encode("utf-8")) > MAX_CV_PROMPT_BYTES:
-        raise CvWorkflowTechnicalError(f"{prompt_id}:proof_packet_too_large")
+    prompt_bytes = len(rendered.text.encode("utf-8"))
+    if prompt_bytes > MAX_CV_PROMPT_BYTES:
+        raise CvProofPacketTooLarge(prompt_id, prompt_bytes, MAX_CV_PROMPT_BYTES)
     request = LlmTaskRequest(
         routing_part="cv_generation_structured_write",
         prompt=rendered.text,
@@ -910,14 +921,36 @@ def run_cv_workflow(
             and (not use_template or previous_manifest.get("outcome") != "accepted"
                  or previous_manifest.get("validated_cv_sha256") == checksum)
         ):
-            manifest = {**previous_manifest, "last_attempt_error": str(exc), "reused": False}
+            # Keep the retained artifact's identity and original telemetry intact.
+            # The current invocation still consumed provider resources before
+            # failing; preserve and return those observations separately.
+            manifest = {
+                **previous_manifest,
+                "last_attempt_id": attempt_id,
+                "last_attempt_error": str(exc),
+                "last_attempt_llm_runtime_observations": runtime_observations,
+                "reused": False,
+            }
+            manifest.pop("last_attempt_error_code", None)
+            manifest.pop("last_attempt_error_facts", None)
+            if isinstance(exc, CvProofPacketTooLarge):
+                manifest.update({
+                    "last_attempt_error_code": "proof_packet_too_large",
+                    "last_attempt_error_facts": exc.facts,
+                })
             if manifest.get("pdf_status") not in {"accepted", "generated"}:
                 manifest.update({"pdf_status": "pending", "pdf_sha256": "", "render_acceptance": {}})
                 manifest_path.write_text(json.dumps(manifest, ensure_ascii=False, indent=2), encoding="utf-8")
                 pdf_status, render_acceptance, pdf_sha256 = render_markdown(markdown)
                 manifest.update({"pdf_status": pdf_status, "pdf_sha256": pdf_sha256, "render_acceptance": render_acceptance})
             manifest_path.write_text(json.dumps(manifest, ensure_ascii=False, indent=2), encoding="utf-8")
-            return {**manifest, "cv_markdown": markdown, "reused": False}
+            return {
+                **manifest,
+                "cv_markdown": markdown,
+                "llm_runtime_observations": runtime_observations,
+                "prior_artifact_retained": True,
+                "reused": False,
+            }
         pdf_status = "not_started"
         pdf_sha256 = ""
         render_acceptance_failed: dict[str, Any] = {}
@@ -979,6 +1012,8 @@ def run_cv_workflow(
             "outcome": retained_outcome if checksum else "generation_failed",
             "termination_reason": retained_feedback["termination_reason"] if checksum else "workflow_technical_failure",
             "error": str(exc),
+            **({"error_code": "proof_packet_too_large", "error_facts": exc.facts}
+               if isinstance(exc, CvProofPacketTooLarge) else {}),
             "input_fingerprint": fingerprint,
             "attempt_id": attempt_id,
             "cv_sha256": checksum,

@@ -16,6 +16,8 @@ Mandatory deterministic failures require correction even when your semantic revi
 
 Return only one JSON object: {"verdict":"PASS|REVISE|REVIEW_REQUIRED","corrections":[...],"warnings":[...],"application_requirements":[...]}. PASS means no material correction remains and mandatory checks pass; corrections must be empty. REVISE means a clear, material, correctable defect or supported important omission remains; corrections must be actionable and nonempty. REVIEW_REQUIRED means a material uncertainty or contradiction in the actual CV content cannot be resolved from supplied sources. Do not use it just because an accurately represented candidate does not establish all JD qualifications. Deterministic check failures take precedence and require REVISE when correctable; unresolved factual contradictions require REVIEW_REQUIRED and must not be rewritten as certainty. For each correction identify affected excerpt/section, problem, available supporting/conflicting evidence, and necessary change. Do not return a correction that asks to keep the draft as it already is, or suggests adding missing evidence that is not in the supplied profile. Check every issue against the exact current draft, never repeat stale corrections or warnings from prior rounds. For example, an absent optional certificate Focus line is correct when there are no verified certificate-specific details; do not ask to keep it absent as a revision. Never approve a draft with known material defects.
 
+When a profile record has `evidence_refs_group`, use the exact list with that key in profile `evidence_ref_groups`; it is equivalent to an inline `evidence_refs` list, not an additional claim.
+
 ## Original job description
 $description
 
@@ -26,15 +28,13 @@ Label: $job_source_label
 ## Canonical candidate profile
 $candidate_profile
 
-When a profile record has `evidence_refs_group`, use the exact list with that key in profile `evidence_ref_groups`; it is equivalent to an inline `evidence_refs` list, not an additional claim.
-
 ## Pipeline-selected supporting evidence
 $selected_evidence
 
 ## Evidence selection summary
 $evidence_selection_summary
 
-A gap with `coverage_ref` belongs to the confirmed gap/unknown list and refers to the identical state by `occurrence_id` in that named coverage collection; it is not resolved or omitted. Evidence findings may group identical facts under `evidence_ids`; the listed IDs all share the displayed state and qualifiers. Treat an incomplete evidence manifest or invalid references as an integrity limitation, not positive proof. References in ranking_conflicting_evidence_ids explain a conflict in requirement context; never use them as proof that the disputed requirement is met. A reference can still support a different, independently grounded claim. Use ranking_evidence_qualifier_gaps to identify the specific requirement and any parent requirement; do not imply that an unmet qualifier is satisfied.
+A gap with `coverage_ref` belongs to the confirmed gap/unknown list and refers to the identical state by `occurrence_id` in that named coverage collection; it is not resolved or omitted. Evidence findings may group identical facts under `evidence_ids`; the listed IDs all share the displayed state and qualifiers. Evidence manifest and requirement-coverage rows may group identical facts with `occurrence_ids` (all listed occurrences share the exact row facts); when `requirement_ids_equal_occurrence_ids` is true, each occurrence ID is also its requirement ID. For distinct IDs, `occurrence_links` preserves explicit occurrence/requirement ID pairs, never a cross-product. Treat every listed link as a separate exact relation. In the requirement context, an `evidence_ids_group` or `occurrence_ids_group` names its exact list in `proof_id_groups`, equivalent to the corresponding inline ID list. Treat an incomplete evidence manifest or invalid references as an integrity limitation, not positive proof. References in ranking_conflicting_evidence_ids explain a conflict in requirement context; never use them as proof that the disputed requirement is met. A reference can still support a different, independently grounded claim. Use ranking_evidence_qualifier_gaps to identify the specific requirement and any parent requirement; do not imply that an unmet qualifier is satisfied.
 
 ## Job requirement context
 $requirement_context

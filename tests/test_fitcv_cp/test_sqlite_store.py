@@ -9118,6 +9118,7 @@ def test_schema_v8_migrates_to_v9_and_supports_not_validated_persistence_and_pdf
         "pdf_status": "failed",
         "pdf_error_code": "renderer_execution_failed",
         "quality_warnings_json": json.dumps({
+            "last_attempt_failure": {"status": "generation_failed", "code": "proof_packet_too_large", "facts": {"prompt_bytes": 700000}},
             "termination_reason": "validator_technical_failure",
             "termination_context": {
                 "reason": "validator_technical_failure",
@@ -9172,6 +9173,7 @@ def test_schema_v8_migrates_to_v9_and_supports_not_validated_persistence_and_pdf
     assert updated["pdf_status"] == "generated"
     assert updated["submission_clearance"] == "blocked"
     assert updated["quality_warnings"]["termination_reason"] == "validator_technical_failure"
+    assert updated["quality_warnings"]["last_attempt_failure"]["facts"]["prompt_bytes"] == 700000
     pdf_download = sqlite_store.get_cv_pdf_download("cv-not-validated-1")
     assert pdf_download is not None
     assert pdf_download["content"] == pdf

@@ -5056,6 +5056,42 @@ def test_build_cv_generation_debug_payload_sanitizes_failure_diagnostics() -> No
     assert "error_message" not in record["cv_generation_trace"]["attempts"][0]
 
 
+def test_failed_cv_packet_retains_prior_successful_usage_without_provider_text() -> None:
+    from types import SimpleNamespace
+    from fitcv.pipeline import _adapt_cv_workflow_result
+    from fitcv_cp.worker_job import _build_cv_generation_debug_payload
+
+    generation = _adapt_cv_workflow_result(
+        {"outcome": "generation_failed", "error": "cv_workflow.compose.v3:proof_packet_too_large",
+         "error_code": "proof_packet_too_large",
+         "error_facts": {"prompt_id": "cv_workflow.compose.v3", "prompt_bytes": 700000, "limit_bytes": 655360},
+         "llm_runtime_observations": [
+             {"prompt_id": "cv_workflow.research.v1", "invocation_index": 1,
+              "evidence": {"status": "succeeded", "provenance": {"model": "provider/model", "latency_ms": 10,
+                   "raw_text": "private provider data"},
+                  "telemetry": {"usage": {"input_tokens": 15, "output_tokens": 3, "total_tokens": 18,
+                      "private_payload": "secret provider input"}}}},
+             {"prompt_id": "cv_workflow.compose.v3", "invocation_index": 2,
+              "evidence": {"status": "failed", "failure": {"error_body": "private error body"}}},
+         ]}, fit_classification="strong", selected_evidence=[], gap_summary={},
+    )
+    payload = json.loads(_build_cv_generation_debug_payload(
+        run_id="proof-too-large", run_record=SimpleNamespace(),
+        summary={"ranked": 1, "cv_generation_debug_records": [generation]},
+        finished_at=datetime.datetime(2026, 12, 29, tzinfo=datetime.timezone.utc),
+    ))
+    row = payload["debug_records"][0]
+    assert row["error"]["code"] == "proof_packet_too_large"
+    assert row["error"]["facts"] == {"prompt_id": "cv_workflow.compose.v3", "prompt_bytes": 700000, "limit_bytes": 655360}
+    evidence = row["llm_runtime_observations"][0]["evidence"]
+    assert evidence["telemetry"]["usage"] == {"input_tokens": 15, "output_tokens": 3, "total_tokens": 18}
+    assert evidence["provenance"]["model"] == "provider/model"
+    assert len(row["llm_runtime_observations"]) == 1
+    assert "private provider data" not in json.dumps(row)
+    assert "secret provider input" not in json.dumps(row)
+    assert "private error body" not in json.dumps(row)
+
+
 def test_build_cv_generation_debug_payload_drops_malformed_failure_diagnostic_fields() -> None:
     from types import SimpleNamespace
 
@@ -6990,6 +7026,29 @@ def test_execute_manual_cv_generation_unranked_preserves_artifacts_and_handles_p
         assert sqlite_store.get_cv_download("cv-unranked-pdfpersistfail")["content"].decode("utf-8") == v3["cv_markdown"]
         assert len(versions_after_pdf_persistence_failure) == 3
 
+        def _fake_failed_regeneration(**kwargs):
+            return {**_fake_workflow_success(**kwargs), "prior_artifact_retained": True,
+                    "last_attempt_error_code": "proof_packet_too_large",
+                    "last_attempt_error_facts": {"prompt_id": "cv_workflow.compose.v3", "prompt_bytes": 700000, "limit_bytes": 655360}}
+
+        with patch("fitcv.pipeline.retrieve_evidence_bundle", side_effect=RuntimeError("retrieval unavailable")), \
+             patch("fitcv.pipeline.run_cv_workflow", side_effect=_fake_failed_regeneration):
+            execute_manual_cv_generation(
+                run_id="run-worker-unranked", run_job_id="rj-unranked-1", job_url=unranked_snapshot["job_url"],
+                reason="Regeneration guard test", actor="operator", cv_version_id="cv-unranked-retained",
+                idempotency_key="idem-unranked-retained", action_id="act-unranked-retained",
+            )
+        versions_retained = sqlite_store.list_cv_versions("rj-unranked-1")
+        retained = next(v for v in versions_retained if v["version_id"] == "cv-unranked-retained")
+        assert retained["generation_status"] == "generated"
+        assert retained["cv_generation_reuse_status"] == "retained_prior_artifact"
+        assert retained["cv_markdown"] == v3["cv_markdown"]
+        assert retained["quality_warnings"]["last_attempt_failure"]["facts"]["prompt_bytes"] == 700000
+        assert "Regeneration failed (proof_packet_too_large); previous CV retained." in retained["quality_warnings"]["warnings"]
+        projected_job = sqlite_store.get_run_job("run-worker-unranked", "rj-unranked-1")
+        assert projected_job["latest_cv_attempt_status"] == "generation_failed"
+        assert projected_job["last_attempt_error"] == "proof_packet_too_large"
+        assert projected_job["capabilities"]["download_md"] is True
         assert len(sqlite_store.list_cv_versions("rj-top-1")) == 1
         run_after = sqlite_store.get_run("run-worker-unranked")
         assert json.loads(run_after.results_export_json) == export_payload

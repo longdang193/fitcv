@@ -677,11 +677,26 @@ def test_pandoc_visible_text_uses_same_definition_list_markdown_extensions(tmp_p
     assert all(kwargs["check"] is True for _, kwargs in observed)
 
 
-@pytest.mark.parametrize("visible_text, expected", [("Candidate Summary Built reliable data pipelines. SQL", "pass"), ("Candidate Summary Built reliable data pipelines.", "fail")])
+@pytest.mark.parametrize(
+    "visible_text, raw_text, expected_visibility, expected_render_status",
+    [
+        ("Candidate Summary Built reliable data pipelines. SQL", None, "pass", "pass"),
+        ("Candidate Summary Built reliable data pipelines.", "Candidate Summary Built reliable data pipelines. SQL", "pass", "pass"),
+        ("Candidate Summary Built reliable data pipelines.", "Candidate Summary Built reliable data pipelines.", "fail", "fail"),
+    ],
+    ids=["complete_text", "raw_extraction_recovers_text", "missing_sql"],
+)
 def test_markdown_native_renderer_records_content_proof(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, visible_text: str, expected: str
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, visible_text: str,
+    raw_text: str | None, expected_visibility: str, expected_render_status: str,
 ) -> None:
+    from fitcv.cv_generator import build_markdown_render_proof_identity
+    from fitcv_cp.run_artifact_contracts import verify_render_proof
+
     monkeypatch.setattr("fitcv.cv_generator.shutil.which", lambda tool: f"/fake/{tool}")
+    raw_extractions = []
+    pdf_bytes = b"%PDF-1.7\n% test fixture"
+    markdown = "# Candidate\n\n## Summary\nBuilt **reliable** data pipelines.\n\n- SQL\n"
 
     def fake_run(command, **kwargs):
         if command[0] == "pandoc":
@@ -689,33 +704,52 @@ def test_markdown_native_renderer_records_content_proof(
                 return types.SimpleNamespace(stdout="<p>Candidate</p><p>Summary</p><p>Built reliable data pipelines.</p><ul><li>SQL</li></ul>")
             if "--from=html" in command:
                 return types.SimpleNamespace(stdout="Candidate\nSummary\nBuilt reliable data pipelines.\nSQL\n")
-            Path(command[command.index("-o") + 1]).write_bytes(b"fake-pdf")
+            Path(command[command.index("-o") + 1]).write_bytes(pdf_bytes)
             return types.SimpleNamespace(stdout="")
         if command[0] == "pdfinfo":
             return types.SimpleNamespace(stdout="Pages: 1\nPage size: 595.28 x 841.89 pts (A4)\nPage rot: 0\n")
         if command[0] == "pdftotext":
+            if "-raw" in command:
+                raw_extractions.append(command)
+                assert raw_text is not None
+                return types.SimpleNamespace(stdout=raw_text)
             return types.SimpleNamespace(stdout=visible_text)
         raise AssertionError(command)
 
     monkeypatch.setattr("fitcv.cv_generator.subprocess.run", fake_run)
     result = render_cv_native_acceptance(
-        "# Candidate\n\n## Summary\nBuilt **reliable** data pipelines.\n\n- SQL\n",
+        markdown,
         CONFIG,
         output_dir=tmp_path,
         markdown_native=True,
     )
 
-    assert result["expected_text_status"] == expected
-    assert result["record_visibility_status"] == expected
-    assert result["prose_visibility_status"] == "not_applicable"
+    # Physical conversion and acceptable page geometry can succeed while the
+    # Markdown-to-PDF content proof fails: missing source text blocks release.
     assert result["renderer_status"] == "rendered"
-    assert result["render_status"] == expected
-    if expected == "fail":
+    assert result["page_count"] == 1
+    assert result["page_fit_status"] == "pass"
+    assert result["artifact_checksum"] == hashlib.sha256(pdf_bytes).hexdigest()
+    assert result["expected_text_status"] == expected_visibility
+    assert result["record_visibility_status"] == expected_visibility
+    assert result["prose_visibility_status"] == "not_applicable"
+    assert result["render_status"] == expected_render_status
+    assert len(raw_extractions) == int(raw_text is not None)
+    if expected_visibility == "fail":
         assert result["diagnostic_code"] == "pdf_expected_text_missing"
         assert result["expected_text_errors"] == ["expected Markdown text is missing from rendered PDF: sql"]
     else:
         assert result.get("diagnostic_code") != "pdf_expected_text_missing"
-        assert not result["expected_text_errors"]
+        assert result["expected_text_errors"] == []
+    proof = verify_render_proof(
+        result,
+        content_checksum=hashlib.sha256(markdown.encode("utf-8")).hexdigest(),
+        artifact_bytes=pdf_bytes,
+        expected_renderer_identity=build_markdown_render_proof_identity(markdown, CONFIG),
+    )
+    assert proof.verified is (expected_render_status == "pass")
+    assert proof.reason == ("render_check_failed" if expected_render_status == "fail" else None)
+
 
 def test_native_renderer_requests_a4_geometry(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr("fitcv.cv_generator.shutil.which", lambda tool: f"/fake/{tool}")
