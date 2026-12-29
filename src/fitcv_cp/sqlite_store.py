@@ -48,6 +48,7 @@ from fitcv.reuse_law_engine import (
 )
 from fitcv.pipeline_stages.common import job_identity_index_keys, job_identity_keys
 from fitcv_cp.backend_runtime import get_backend_runtime
+from fitcv_cp.checkpoint_storage import decode_checkpoint_from_storage, encode_checkpoint_for_storage
 from fitcv_cp.candidate_profile_seeds import build_candidate_profile_seeds
 from fitcv_cp.company_catalog import BUNDLED_CATALOG_REVISION, BUNDLED_COMPANY_CATALOG, validate_catalog
 from fitcv.job_sources import JobSourceError, build_trusted_provider_config, validate_trusted_provider_config
@@ -141,7 +142,7 @@ _EVENT_APPEND_RETRY_DELAY_SECONDS = 0.2
 _DEGRADATION_REASON_NONE = "none"
 _SQLITE_OPEN_RETRY_ATTEMPTS = 3
 _SQLITE_OPEN_RETRY_DELAY_SECONDS = 0.2
-CONTROL_PLANE_SCHEMA_VERSION = 12
+CONTROL_PLANE_SCHEMA_VERSION = 13
 _CV_PDF_STATUSES = {"pending", "generated", "failed"}
 _CV_SUBMISSION_CLEARANCES = {"blocked", "eligible"}
 _USABLE_CV_GENERATION_STATUSES = frozenset({"generated", "review_required", "not_validated", "pdf_failed"})
@@ -997,10 +998,10 @@ def _ensure_control_plane_schema(
             "SELECT name FROM sqlite_master WHERE type = 'table' AND name NOT LIKE 'sqlite_%'"
         )
     }
-    if version not in {0, 3, 4, 5, 6, 7, 8, 9, 10, 11, CONTROL_PLANE_SCHEMA_VERSION} or (version == 0 and existing_tables):
+    if version not in {0, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, CONTROL_PLANE_SCHEMA_VERSION} or (version == 0 and existing_tables):
         raise DatabaseSchemaIncompatibleError(version)
     validate_catalog(tuple(record.as_dict() for record in BUNDLED_COMPANY_CATALOG))
-    if version == CONTROL_PLANE_SCHEMA_VERSION and "integration_migrations" in existing_tables:
+    if version >= 12 and "integration_migrations" in existing_tables:
         marker = conn.execute(
             "SELECT details_json FROM integration_migrations WHERE migration_key = ?",
             (SCAN_PROVIDER_CATALOG_MIGRATION,),
@@ -7551,9 +7552,11 @@ def _encode_filter_json(value: Any) -> str:
     )
 
 
-def _pipeline_run_to_json(run: PipelineRun) -> str:
+def _pipeline_run_to_json(run: PipelineRun, *, preserved_checkpoint: Any = ...) -> str:
     payload = dataclasses.asdict(run)
     payload["status"] = run.status.value
+    payload["checkpoint_payload_json"] = (encode_checkpoint_for_storage(run.checkpoint_payload_json)
+                                          if preserved_checkpoint is ... else preserved_checkpoint)
     # Persist one canonical stage artifact. The deserializer still accepts the
     # legacy stage_artifacts_json alias for historical rows.
     for field_name in (
@@ -7683,7 +7686,7 @@ def _update_pipeline_run_json_field_with_result(
     _validate_pipeline_runs_json_field_name(field_name)
     return _update_run_compatibility_field(run_id, field_name, field_value)
 
-def _pipeline_run_from_json(run_json: str) -> Optional[PipelineRun]:
+def _pipeline_run_from_json(run_json: str, *, include_checkpoint: bool = True) -> Optional[PipelineRun]:
     try:
         payload = json.loads(run_json)
     except Exception:
@@ -7730,7 +7733,8 @@ def _pipeline_run_from_json(run_json: str) -> Optional[PipelineRun]:
         next_stage=payload.get("next_stage"),
         last_completed_stage=payload.get("last_completed_stage"),
         completed_stages=list(payload.get("completed_stages") or []) or None,
-        checkpoint_payload_json=payload.get("checkpoint_payload_json"),
+        checkpoint_payload_json=(decode_checkpoint_from_storage(payload.get("checkpoint_payload_json"))
+                                 if include_checkpoint else None),
         jobs_input_source=payload.get("jobs_input_source"),
         jobs_input_json=payload.get("jobs_input_json"),
         jobs_input_manifest_json=payload.get("jobs_input_manifest_json"),
@@ -9481,7 +9485,7 @@ def _settings_revision(run: PipelineRun) -> str:
     return hashlib.sha256(payload.encode("utf-8")).hexdigest()
 
 
-def _write_normalized_run(conn: sqlite3.Connection, run: PipelineRun, *, insert: bool) -> None:
+def _write_normalized_run(conn: sqlite3.Connection, run: PipelineRun, *, insert: bool, preserved_checkpoint: Any = ...) -> None:
     values = (
         _run_name(run), run.status.value, run.status_detail, run.triggered_by, run.trigger_source,
         run.run_mode, run.created_at.isoformat(), run.started_at.isoformat() if run.started_at else None,
@@ -9497,7 +9501,7 @@ def _write_normalized_run(conn: sqlite3.Connection, run: PipelineRun, *, insert:
         int(run.cvs_generated or 0), int(run.progress_completed or 0),
         int(run.progress_total or len(PROTOTYPE_STAGES)), run.settings_used_json, _settings_revision(run), run.warning_json,
         run.error_stage, run.error_message, int(bool(run.partial_completion)),
-        _pipeline_run_to_json(run), run.run_id,
+        _pipeline_run_to_json(run, preserved_checkpoint=preserved_checkpoint), run.run_id,
     )
     if insert:
         conn.execute(
@@ -9616,8 +9620,8 @@ def _run_summary_dict_from_row(row: sqlite3.Row) -> dict[str, Any]:
     }
 
 
-def _normalized_run_from_row(row: sqlite3.Row) -> PipelineRun | None:
-    run = _pipeline_run_from_json(str(row["compatibility_json"]))
+def _normalized_run_from_row(row: sqlite3.Row, *, include_checkpoint: bool = True) -> PipelineRun | None:
+    run = _pipeline_run_from_json(str(row["compatibility_json"]), include_checkpoint=include_checkpoint)
     if run is None:
         return None
     run.status = RunStatus(str(row["backend_status"]))
@@ -9682,10 +9686,11 @@ def insert_run(run: PipelineRun, *_compat_args: Any, **_compat_kwargs: Any) -> N
             jobs=[dict(job) for job in jobs if isinstance(job, dict)],
         )
         return
+    stored_checkpoint = encode_checkpoint_for_storage(run.checkpoint_payload_json)
     with _sqlite_connection(Path(_local_sqlite_path())) as conn:
         _require_control_plane_schema(conn)
         _require_process_event_tables(conn)
-        _write_normalized_run(conn, dataclasses.replace(run), insert=True)
+        _write_normalized_run(conn, dataclasses.replace(run), insert=True, preserved_checkpoint=stored_checkpoint)
         conn.commit()
 
 
@@ -10344,6 +10349,9 @@ def _apply_run_checkpoint_in_conn(
 
 
 def update_run_checkpoint(run_id: str, *_compat_args: Any, **kwargs: Any) -> PersistenceResult:
+    # Compress before acquiring the writer lock; large checkpoints are a
+    # normal stage transition, not a reason to block unrelated readers/writers.
+    checkpoint_payload_json = encode_checkpoint_for_storage(kwargs.get("checkpoint_payload_json"))
     with _sqlite_connection(Path(_local_sqlite_path())) as conn:
         _require_control_plane_schema(conn)
         conn.execute("BEGIN IMMEDIATE")
@@ -10354,7 +10362,7 @@ def update_run_checkpoint(run_id: str, *_compat_args: Any, **kwargs: Any) -> Per
             next_stage=kwargs.get("next_stage"),
             last_completed_stage=kwargs.get("last_completed_stage"),
             completed_stages=kwargs.get("completed_stages"),
-            checkpoint_payload_json=kwargs.get("checkpoint_payload_json"),
+            checkpoint_payload_json=checkpoint_payload_json,
         )
         if result["persistence_status"] != "persisted":
             conn.rollback()
@@ -10405,6 +10413,11 @@ def commit_run_lifecycle_transition(
     """Commit one logical run lifecycle/checkpoint/snapshot transition in one transaction."""
     if (expected_attempt_id is None) != (expected_owner_token is None):
         raise ValueError("expected_attempt_id and expected_owner_token must be provided together")
+    if checkpoint is not None:
+        checkpoint = {
+            **checkpoint,
+            "checkpoint_payload_json": encode_checkpoint_for_storage(checkpoint.get("checkpoint_payload_json")),
+        }
     prepared_snapshot = (
         _prepare_pipeline_snapshot(run_id, snapshot_summary, snapshot_at or datetime.datetime.now(datetime.timezone.utc))
         if snapshot_summary is not None else None
@@ -10633,6 +10646,7 @@ def create_run_bundle(
 ) -> dict[str, Any]:
     from fitcv_cp.run_lifecycle import PROTOTYPE_STAGES
 
+    stored_checkpoint = encode_checkpoint_for_storage(run.checkpoint_payload_json)
     connection_context = (
         nullcontext(_conn)
         if _conn is not None
@@ -10742,7 +10756,7 @@ def create_run_bundle(
                     "synonym_policy_bundle_snapshot_json": json.dumps(bundle_snapshot, ensure_ascii=False),
                 }
             run.total_jobs = len(jobs)
-            _write_normalized_run(conn, run, insert=True)
+            _write_normalized_run(conn, run, insert=True, preserved_checkpoint=stored_checkpoint)
             jobs_json = str(input_resource.get("jobs_snapshot_json") or json.dumps(jobs))
             byte_length = input_resource.get("byte_length")
             if byte_length is None:
@@ -11164,7 +11178,7 @@ def _run_history_pipeline_run(
         next_stage=payload.get("next_stage"),
         last_completed_stage=payload.get("last_completed_stage"),
         completed_stages=list(payload.get("completed_stages") or []) if isinstance(payload.get("completed_stages"), list) else None,
-        checkpoint_payload_json=payload.get("checkpoint_payload_json"),
+        checkpoint_payload_json=decode_checkpoint_from_storage(payload.get("checkpoint_payload_json")),
         jobs_input_source=payload.get("jobs_input_source"),
         jobs_input_json=payload.get("jobs_input_json") if isinstance(payload.get("jobs_input_json"), str) else (
             _run_history_canonical_json(payload["jobs_input_json"]) if payload.get("jobs_input_json") is not None else None
@@ -12532,11 +12546,16 @@ def request_run_cancel(
         conn.row_factory = sqlite3.Row
         _require_control_plane_schema(conn)
         conn.execute("BEGIN IMMEDIATE")
-        row = conn.execute("SELECT * FROM pipeline_runs WHERE run_id = ?", (run_id,)).fetchone()
+        row = conn.execute(
+            "SELECT *, json_extract(compatibility_json, '$.checkpoint_payload_json') AS stored_checkpoint "
+            "FROM pipeline_runs WHERE run_id = ?", (run_id,)
+        ).fetchone()
         if row is None:
             conn.rollback()
             return False
-        run = _normalized_run_from_row(row)
+        # Cancellation updates metadata only: preserve the exact stored string
+        # without reading/recompressing its resume bytes, even if it is corrupt.
+        run = _normalized_run_from_row(row, include_checkpoint=False)
         if run is None:
             conn.rollback()
             return False
@@ -12571,7 +12590,7 @@ def request_run_cancel(
                 progress_total=len(PROTOTYPE_STAGES),
                 status_detail="partial_completion" if partial_completion else RunStatus.CANCELLED.value,
             )
-        _write_normalized_run(conn, updated, insert=False)
+        _write_normalized_run(conn, updated, insert=False, preserved_checkpoint=row["stored_checkpoint"])
         if updated.status is RunStatus.CANCELLED and run.status not in {
             RunStatus.CANCELLED, RunStatus.SUCCEEDED, RunStatus.FAILED
         }:
@@ -15458,7 +15477,9 @@ def _ensure_run_job_result_aggregates(
         """CREATE INDEX IF NOT EXISTS ix_run_job_result_contributions_run
            ON run_job_result_contributions(run_id, run_job_id)"""
     )
-    if existing_version < CONTROL_PLANE_SCHEMA_VERSION:
+    # The v12 aggregate migration is unrelated to v13 checkpoint encoding.
+    # Do not rebuild existing aggregates during a format-only startup upgrade.
+    if existing_version < 12:
         run_ids = [str(row[0]) for row in conn.execute("SELECT run_id FROM pipeline_runs").fetchall()]
     else:
         run_ids = [str(row[0]) for row in conn.execute(
