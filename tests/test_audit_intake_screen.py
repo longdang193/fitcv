@@ -333,7 +333,7 @@ def test_live_phd_field_or_requires_shared_doctoral_enrolment():
     assert _screen(job, current_phd)["passed_records"][0]["marks"][0]["details"]["requirement"] == "current_doctorate_year"
 
 
-@pytest.mark.parametrize("shape", ["master", "split", "extra_or", "trailing", "preceding", "multi_span", "missing", "unknown", "preferred", "unverified_parent", "negated"])
+@pytest.mark.parametrize("shape", ["master", "split", "extra_or", "trailing", "preceding", "trailing_parenthetical", "preceding_parenthetical", "multi_span", "parent_multi_span", "missing", "unknown", "preferred", "unverified_parent", "negated"])
 def test_doctoral_or_does_not_invent_proof_for_other_or_incomplete_alternatives(shape):
     job = _live_phd_field_or_job()
     parent, first, second, _ = job["mandatory_clauses"]
@@ -353,6 +353,14 @@ def test_doctoral_or_does_not_invent_proof_for_other_or_incomplete_alternatives(
         job["description_cleaned"] += " or equivalent industry experience"
     elif shape == "preceding":
         job["description_cleaned"] = "A master's student or " + job["description_cleaned"]
+    elif shape == "trailing_parenthetical":
+        job["description_cleaned"] += " (or a master's student with relevant experience)"
+    elif shape == "preceding_parenthetical":
+        job["description_cleaned"] = "A master's student or (" + job["description_cleaned"] + ")"
+    elif shape == "parent_multi_span":
+        alternative = "Candidates with a master's degree and relevant work experience may also apply"
+        job["description_cleaned"] += ". " + alternative
+        parent["source_spans"].append({"source_field": "description", "text": alternative})
     elif shape == "multi_span":
         job["description_cleaned"] += ". Applicants with a master's degree are welcome."
         second["source_spans"].append({"source_field": "description", "text": "a master's degree"})

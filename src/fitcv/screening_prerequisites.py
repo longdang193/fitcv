@@ -132,6 +132,11 @@ def _source_proves_shared_doctoral_status(
     without_year = _YEAR_ALTERNATIVE.sub("", quote)
     if not _PHD_FIELD_ALTERNATIVE.fullmatch(quote) or _AMBIGUOUS_ALT.search(without_year):
         return False
+    # A single complete parent anchor is necessary: another parent span may
+    # express an alternative not captured by the direct child anchors.
+    parent_spans = row.get("source_spans")
+    if not isinstance(parent_spans, list) or len(parent_spans) != 1:
+        return False
     child_ids = row.get("child_occurrence_ids")
     if not isinstance(child_ids, list) or len(set(map(str, child_ids))) < 2:
         return False
@@ -156,7 +161,12 @@ def _source_proves_shared_doctoral_status(
     # before or after the captured parent.
     quote_end = quote_start + len(parent_quote)
     before, after = source[max(0, quote_start-45):quote_start], source[quote_end:quote_end+45]
-    if re.search(r"\b(?:or|oder)\s*$|/\s*$", before) or re.match(r"\s*[,;.]?\s*(?:or\b|oder\b|alternatively\b|/)", after):
+    # An opening/closing delimiter can separate the alternative from the
+    # stored quote (for example, "(or a master's student)").
+    boundary = r"[\s,;.:()\[\]–—-]*"
+    if re.search(r"(?:\b(?:or|oder|alternatively)\b|/)" + boundary + r"$", before) or re.match(
+        boundary + r"(?:or\b|oder\b|alternatively\b|/)", after
+    ):
         return False
     return True
 
