@@ -27,7 +27,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Callable
 
-from fitcv.requirement_source_blocks import source_blocks, unquoted_candidate_block_ids
+from fitcv.requirement_source_blocks import source_attested_skill_mode, source_blocks, unquoted_candidate_block_ids
 from fitcv.config import (
     DEFAULT_RANKING_REQUEST_MAX_CHARS,
     get_prompt_replacement,
@@ -90,7 +90,7 @@ RANKING_MAX_REQUIREMENT_IDS = 32
 _RESOLVED_RANKING_REQUEST_KEY = "_resolved_ranking_request"
 # Keep requirements, fallback source text, skills/languages, eligibility facts,
 # and the profile's explicit mandatory facts intact. These fields are only background.
-_RANKING_OPTIONAL_JOB_FIELDS = ("preferred_skills", "seniority", "job_family", "domain", "unverified_source_clauses")
+_RANKING_OPTIONAL_JOB_FIELDS = ("preferred_skills", "seniority", "job_family", "domain", "unverified_source_clauses", "skill_relevance_hints")
 _RANKING_OPTIONAL_CANDIDATE_FIELDS = ("employment", "projects", "achievements")
 
 
@@ -1189,7 +1189,14 @@ def build_ranking_job_input(
     canonical_evidence_pool = profile.get("_projected_evidence_pool")
     if not isinstance(canonical_evidence_pool, list):
         canonical_evidence_pool = project_candidate_evidence(profile)
+    source_attested = source_attested_skill_mode(job)
     required_values = list(job.get("required_skills_canonical") or job.get("required_skills") or [])
+    technology_values = list(job.get("tech_stack_canonical") or job.get("tech_stack") or [])
+    relevance_hints = list(dict.fromkeys([*required_values, *technology_values])) if source_attested else []
+    if source_attested:
+        # The structured clauses below are the authoritative mandatory facts.
+        # Avoid handing the ranking model a second, flattened list of them.
+        required_values, technology_values = [], []
     all_required_skills, required_canonical = canonical_values(
         required_values,
         limit=max(8, len(required_values)),
@@ -1204,7 +1211,6 @@ def build_ranking_job_input(
             continue
         candidate_skill_keys_seen.add(canonical)
         all_candidate_skills.append(display)
-    technology_values = list(job.get("tech_stack_canonical") or job.get("tech_stack") or [])
     all_technology_requirements, technology_canonical = canonical_values(
         technology_values,
         limit=max(8, len(technology_values)),
@@ -1222,7 +1228,10 @@ def build_ranking_job_input(
         if isinstance(entity, dict):
             canonical = ranking_skill_key(entity.get("canonical") or entity.get("raw_text"), policy)
             if canonical:
-                priority_keys[canonical] = 0
+                if source_attested:
+                    priority_keys.setdefault(canonical, 2)
+                else:
+                    priority_keys[canonical] = 0
     prioritized_candidate_skills = sorted(
         all_candidate_skills,
         key=lambda skill: min(priority_keys.get(_canonical_skill(skill, policy), 3),
@@ -1272,6 +1281,7 @@ def build_ranking_job_input(
     job_context_terms = [
         *all_required_skills,
         *all_technology_requirements,
+        *relevance_hints,
         *preferred_skills,
         *list(job.get("responsibilities") or []),
         str(job.get("title") or ""),
@@ -1468,12 +1478,17 @@ def build_ranking_job_input(
         "location": {"location_type": str(job.get("location_type") or ""), "actual_location": job.get("actual_location") or job.get("location") or None},
         "years_experience_min": job.get("years_experience_min"),
         "years_experience_max": job.get("years_experience_max"),
-        "skill_coverage": {
-            "matched": matched_skills[:8],
-            "missing": missing_skills[:8],
-            "matched_count": len(matched_skills),
-            "required_count": len(all_required_skills),
-        },
+        **({
+            "skill_relevance_hints": _bounded_values(relevance_hints, limit=24),
+            "skill_scope_note": "Skill relevance hints are not independent mandatory requirements or proof. Use source-attested mandatory clauses with their logical operators and qualifiers.",
+        } if source_attested else {
+            "skill_coverage": {
+                "matched": matched_skills[:8],
+                "missing": missing_skills[:8],
+                "matched_count": len(matched_skills),
+                "required_count": len(all_required_skills),
+            },
+        }),
         **{
             key: _bounded_text(job.get(key), RANKING_TERM_MAX_CHARS)
             for key in ("experience_level", "contract_type", "company_name")

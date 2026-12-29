@@ -23,7 +23,7 @@ def job(source, clauses, **fields):
     assert not result["errors"]
     return merge_scraped_and_enriched(
         {"job_url": "https://example.test/jobs/123", "title": "Analytics internship", "description": source},
-        result["parsed"], {},
+        result["parsed"], {"prompts": {"enrich": {"extraction": {"prompt_id": "enrich.extraction.source_attested.v2"}}}},
     )
 
 
@@ -243,3 +243,141 @@ def test_repeated_fresh_identical_wording_in_distinct_blocks_has_distinct_genera
     b.pop("occurrence_id")
     rows = job(source, [a,b])["mandatory_clauses"]
     assert rows[0]["occurrence_id"] != rows[1]["occurrence_id"]
+
+
+def test_unlinked_flat_skills_are_only_relevance_not_mandatory_proof():
+    from fitcv.evidence import build_required_skill_descriptors
+    from fitcv.ai_score import build_ranking_job_input
+    from fitcv.agentic_cv_analysis import build_analysis_input_summary
+    from fitcv.requirement_source_blocks import SOURCE_ATTESTED_SKILL_MODE
+
+    j = job("Our team uses Python and Excel every day.", [],
+            required_skills=["Python", "Excel"],
+            required_skill_entities=[{"raw_text": "Python", "canonical": "python", "confidence": .99},
+                                     {"raw_text": "Excel", "canonical": "excel", "confidence": .99}])
+    assert j["required_skill_proof_mode"] == SOURCE_ATTESTED_SKILL_MODE
+    assert {e["proof_role"] for e in j["required_skill_entities"]} == {"relevance_only"}
+    assert not [r for r in build_requirement_occurrences(j) if r.category == "required"]
+    assert build_required_skill_descriptors(j, {}) == []
+    result = run(j)
+    assert result["coverage"]["required"]["total"] == 0
+    ranking = json.loads(build_ranking_job_input(j, {})["job_requirements"])
+    assert "skill_coverage" not in ranking
+    assert ranking["skill_relevance_hints"]
+    summary = build_analysis_input_summary(j)
+    assert "required_skills" not in summary and summary["skill_relevance_hints"]
+
+
+@pytest.mark.parametrize("operator,connector,expected", [("AND", "and", "P"), ("OR", "or", "S")])
+def test_flat_group_children_project_without_minting_new_roots(operator, connector, expected):
+    from fitcv.requirement_source_blocks import source_skill_requirement_contexts
+    source = f"Python {connector} Kubernetes"
+    j = job(source, [
+        clause("group", source, compound_operator=operator, child_occurrence_ids=["py", "kube"]),
+        clause("py", "Python", kind="required_skill", skill="Python"),
+        clause("kube", "Kubernetes", kind="required_skill", skill="Kubernetes"),
+    ], required_skills=["Python", "Kubernetes", "Excel"], required_skill_entities=[{"raw_text": v, "canonical": v, "confidence": .99} for v in ("Python", "Kubernetes", "Excel")])
+    assert {r.occurrence_id for r in build_requirement_occurrences(j)} == {"group", "py", "kube"}
+    projections = {e["raw_text"].lower(): (e.get("proof_role"), e.get("source_requirement_id")) for e in j["required_skill_entities"]}
+    assert projections["python"] == ("source_projection", "py")
+    assert projections["kubernetes"] == ("source_projection", "kube")
+    assert projections["excel"] == ("relevance_only", None)
+    result = run(j)
+    assert result["coverage"]["required"]["total"] == 1
+    assert next(s for s in result["coverage"]["states"] if s["occurrence_id"] == "group")["state"] == expected
+    assert source_skill_requirement_contexts(j) == [source]
+
+
+def test_bare_verified_python_is_single_root_with_proof_and_cache_marker():
+    from fitcv.enrich import _cached_structured_row_to_enriched_payload, _map_to_run_structured_jobs_row
+    from fitcv.requirement_source_blocks import source_attested_skill_mode
+    j = job("Python", [clause("py", "Python", kind="required_skill", skill="Python")],
+            required_skills=["Python"], required_skill_entities=[{"raw_text": "Python", "canonical": "python", "confidence": .99}])
+    assert j["required_skill_entities"][0]["source_requirement_id"] == "py"
+    assert run(j)["coverage"]["required"]["supported"] == 1
+    stored = _map_to_run_structured_jobs_row(j, "test")
+    assert source_attested_skill_mode(stored)
+    assert source_attested_skill_mode(_cached_structured_row_to_enriched_payload(stored))
+
+
+def test_qualified_suite_does_not_promote_example_tools_to_required_roots():
+    source = "Sicherer Umgang mit MS Office, insbesondere Excel und PowerPoint"
+    j = job(source, [clause("office", source, kind="required_skill", skill="MS Office")],
+            required_skills=["MS Office", "Excel", "PowerPoint"], required_skill_entities=[{"raw_text": v, "canonical": v, "confidence": .99} for v in ("MS Office", "Excel", "PowerPoint")])
+    assert {r.occurrence_id for r in build_requirement_occurrences(j)} == {"office"}
+    assert len(j["required_skill_entities"]) == 3
+    assert all(e.get("source_requirement_id") == "office" for e in j["required_skill_entities"])
+    assert run(j)["coverage"]["required"]["total"] == 1
+
+
+def test_unmodeled_shared_scope_cannot_be_proved_by_bare_alternative():
+    source = "Experience with Python or Kubernetes"
+    j = job(source, [
+        clause("group", source, compound_operator="OR", child_occurrence_ids=["py", "kube"]),
+        clause("py", "Python", kind="required_skill", skill="Python"),
+        clause("kube", "Kubernetes", kind="required_skill", skill="Kubernetes"),
+    ], required_skills=["Python", "Kubernetes"])
+    result = run(j)
+    assert result["coverage"]["required"]["supported"] == 0
+    assert result["coverage"]["required"]["unknown"] == 1
+    assert result["coverage"]["states"][0]["evidence_ids"]
+
+
+def test_ambiguous_or_substring_projections_never_guess_source_ids():
+    from fitcv.requirement_source_blocks import project_required_skill_entities
+    j = job("Python\nPython\nNoSQL and C++", [
+        clause("p1", "Python", "B1", kind="required_skill", skill="Python"),
+        clause("p2", "Python", "B2", kind="required_skill", skill="Python"),
+        clause("compound", "NoSQL and C++", "B3", kind="technical"),
+    ])
+    j["required_skill_entities"] = [{"raw_text": value, "source_requirement_id": "invented"} for value in ["Python", "SQL", "C", "NoSQL"]]
+    result = project_required_skill_entities(j)
+    by_name = {r["raw_text"]: r for r in result}
+    for v in ("Python", "SQL", "C"):
+        assert by_name[v]["proof_role"] == "relevance_only"
+        assert "source_requirement_id" not in by_name[v]
+    assert by_name["NoSQL"]["source_requirement_id"] == "compound"
+
+
+def test_legacy_flat_skill_behavior_is_not_activated_by_provider_metadata():
+    from fitcv.evidence import build_required_skill_descriptors
+    from fitcv.requirement_source_blocks import source_attested_skill_mode
+    source = "Python"
+    p = parse_extraction_response(json.dumps({"mandatory_clauses": [], "required_skills": ["Python"]}), {})["parsed"]
+    j = merge_scraped_and_enriched({"job_url": "https://example.test/legacy", "description": source}, p, {})
+    assert not source_attested_skill_mode(j)
+    assert build_required_skill_descriptors(j, {})
+    j["required_skill_entities"] = [{"raw_text": "Python", "proof_role": "relevance_only"}]
+    assert not source_attested_skill_mode(j)
+
+
+def test_unique_projection_can_nominate_source_anchor_but_not_prove_experience():
+    from fitcv.shortlist_structural_proof import StructuralSkillProof
+    source = "Erste Erfahrung in der Datenanalyse"
+    j = job(source, [clause("analysis", source, kind="required_skill")],
+            required_skills=["Datenanalyse"], required_skill_entities=[{"raw_text": "Datenanalyse", "canonical": "Datenanalyse", "confidence": .99}])
+    item = {"evidence_id": "analysis-fixture", "content_hash": "fixture",
+            "source_refs": [{"document_id": "fixture"}], "skills": ["Datenanalyse"],
+            "text": "Datenanalyse"}
+    candidates = list(StructuralSkillProof([item], {}).candidates(j))
+    assert len(candidates) == 1
+    proof = candidates[0]["requirement_assessments"]["analysis"]
+    assert proof["canonical_match"] and not proof["qualified_support"]
+
+
+def test_cv_analysis_fingerprint_distinguishes_projection_mode_even_without_descriptors():
+    from fitcv.evidence import build_cv_analysis_input_fingerprint
+    profile = yaml.safe_load(Path("data/candidate_profile.v2.sample.yaml").read_text(encoding="utf-8"))
+    j = job("Our team uses Python.", [], required_skills=["Python"])
+    legacy = {key: value for key, value in j.items() if key != "required_skill_proof_mode"}
+    first = build_cv_analysis_input_fingerprint(profile, legacy, {})
+    second = build_cv_analysis_input_fingerprint(profile, j, {})
+    assert first["fingerprint"] != second["fingerprint"]
+    assert second["payload"]["job"]["required_skill_proof_mode"]
+
+
+def test_truncated_legacy_skill_clause_remains_unknown_despite_linked_skill():
+    source = "Erste Erfahrung in der Datenanalyse (z. B. mit Excel, Python, SQL oder BI-Tools) sowie idealerweise Kontakte."
+    j = job(source, [clause("analysis", "Erste Erfahrung in der Datenanalyse", kind="required_skill")],
+            required_skills=["Datenanalyse"], required_skill_entities=[{"raw_text": "Datenanalyse", "canonical": "Datenanalyse", "confidence": .99}])
+    assert run(j)["coverage"]["required"]["supported"] == 0

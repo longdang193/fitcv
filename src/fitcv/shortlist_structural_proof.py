@@ -7,7 +7,7 @@ from collections.abc import Mapping
 from typing import Any
 
 from fitcv.evidence import _assess_requirement_support, _parse_requirement_qualifiers
-from fitcv.requirement_source_blocks import complete_group_scope
+from fitcv.requirement_source_blocks import complete_group_scope, source_attested_skill_mode, project_required_skill_entities
 from fitcv.rule_filter import canonicalize_skill
 from fitcv.source_clause_context import source_clause_context, strip_source_bullet
 
@@ -35,7 +35,7 @@ _SKILL_ASSERTION_CUE = re.compile(
     r"erfahrung\w*|kenntnisse?|umgang|beherrsch\w*|praxis)\b",
     re.I,
 )
-_DIRECT_SKILL_PREPOSITION = re.compile(r"\b(?:with|in|of|using|mit|in|von)\s*$", re.I)
+_DIRECT_SKILL_PREPOSITION = re.compile(r"\b(?:with|in|of|using|mit|von)(?:\s+(?:the|der|dem|den))?\s*$", re.I)
 
 
 def _literal_skill_anchor(clause, wording):
@@ -161,6 +161,11 @@ class StructuralSkillProof:
         skip_ids = set(skip_ids)
         if not self.index:
             return
+        projected = defaultdict(set)
+        if source_attested_skill_mode(job):
+            for entity in project_required_skill_entities(job):
+                if entity.get("proof_role") == "source_projection":
+                    projected[entity["source_requirement_id"]].add(str(entity.get("raw_text") or ""))
         for clause, wording in standalone_clause_quotes(job):
             oid = clause["occurrence_id"]
             if oid in skip_ids or (allowed_ids is not None and oid not in allowed_ids):
@@ -172,14 +177,19 @@ class StructuralSkillProof:
             qualified = residual != wording or bool(clause.get("qualifiers"))
             skill = canonicalize_skill(residual, self.config)
             office = _office_identity(residual)
-            anchor = _literal_skill_anchor(clause, wording)
+            hint = clause.get("skill_text")
+            if not hint and len(projected[oid]) == 1:
+                # A uniquely linked literal projection may nominate an anchor,
+                # but the complete source wording still controls proof.
+                hint = next(iter(projected[oid]))
+            anchor = _literal_skill_anchor({**clause, "skill_text": hint}, wording)
             if office is not None:
                 # The complete verified suite clause itself attests the
                 # requested suite; individual components are only partial.
                 named = [s for s in _OFFICE_COMPONENTS if s.split()[-1].casefold() in office[1]]
                 skills = [canonicalize_skill(s, self.config) for s in (named or _OFFICE_COMPONENTS)]
                 qualified = True
-            elif clause.get("skill_text"):
+            elif hint:
                 # Fail safely on malformed provider hints instead of silently
                 # treating a normalized or translated claim as full support.
                 if anchor is None:

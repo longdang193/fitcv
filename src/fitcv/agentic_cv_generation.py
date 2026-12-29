@@ -48,6 +48,7 @@ from fitcv.config import (
     get_cv_renderer_strategy,
 )
 from fitcv.contracts import FINAL_ARTIFACT_CONTRACT_VERSION, TRACE_CONTRACT_VERSION
+from fitcv.requirement_source_blocks import source_attested_skill_mode, source_skill_requirement_contexts
 from fitcv.rule_filter import canonicalize_skill
 from fitcv.section_policy import meaningful_certification_rows, resolve_mycvs_v1_policy
 from fitcv.runtime_routing import resolve_cv_generation_routing_snapshot
@@ -1399,7 +1400,8 @@ def _empty_repair_attempt() -> RepairAttempt:
 
 def _build_requirement_priorities(job: dict[str, Any]) -> list[dict[str, Any]]:
     priorities: list[dict[str, Any]] = []
-    for index, requirement in enumerate(list(job.get("required_skills") or [])):
+    requirements = source_skill_requirement_contexts(job) if source_attested_skill_mode(job) else list(job.get("required_skills") or [])
+    for index, requirement in enumerate(requirements):
         priorities.append(
             {
                 "requirement": str(requirement),
@@ -1421,7 +1423,8 @@ def _build_generation_ready_analysis(
         for item in list(analysis_record.get("evidence_payload") or [])
         if str(item.get("evidence_id") or item.get("claim_id") or "")
     ]
-    required_skills = [str(skill) for skill in list(job.get("required_skills") or []) if str(skill)]
+    source_attested = source_attested_skill_mode(job)
+    required_skills = source_skill_requirement_contexts(job) if source_attested else [str(skill) for skill in list(job.get("required_skills") or []) if str(skill)]
     requirement_priorities = _build_requirement_priorities(job)
     hold_reason = str(
         (analysis_record.get("outcome_reason") or analysis_record.get("error") or {}).get("message") or ""
@@ -1429,6 +1432,19 @@ def _build_generation_ready_analysis(
     ready_for_generation = str(analysis_record.get("status") or "") == READY_FOR_GENERATION_STATUS
     unsupported_requirements_count = 0 if allowed_claim_ids else len(required_skills)
     selected_claim_ids = list(allowed_claim_ids)
+    claim_support = {claim_id: [] for claim_id in selected_claim_ids}
+    if source_attested:
+        for row in analysis_record.get("requirement_coverage") or []:
+            if row.get("selected_support") != "verified" or not row.get("source_requirement_id"):
+                continue
+            requirement = str(row.get("requirement") or "")
+            for claim_id in row.get("supporting_evidence_ids") or []:
+                if claim_id in claim_support and requirement and requirement not in claim_support[claim_id]:
+                    claim_support[claim_id].append(requirement)
+        supported_count = len(set(required_skills) & {r for rs in claim_support.values() for r in rs})
+        unsupported_requirements_count = len(required_skills) - supported_count
+    else:
+        supported_count = len(required_skills) if selected_claim_ids else 0
     return {
         "analysis_id": str(analysis_record.get("analysis_input_fingerprint") or extract_job_url(job) or "analysis"),
         "job_input": {
@@ -1450,7 +1466,7 @@ def _build_generation_ready_analysis(
             {
                 "claim_id": claim_id,
                 "evidence": claim_id,
-                "supports_requirements": required_skills,
+                "supports_requirements": claim_support[claim_id] if source_attested else required_skills,
             }
             for claim_id in selected_claim_ids
         ],
@@ -1460,7 +1476,7 @@ def _build_generation_ready_analysis(
             "uncertainty_notes": [],
         },
         "readiness_diagnostics": {
-            "supported_requirements_count": len(required_skills) if selected_claim_ids else 0,
+            "supported_requirements_count": supported_count,
             "unsupported_requirements_count": unsupported_requirements_count,
             "weak_evidence_claim_ids": [],
             "selected_evidence_claim_ids": selected_claim_ids,

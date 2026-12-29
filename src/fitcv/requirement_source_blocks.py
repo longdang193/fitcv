@@ -138,3 +138,138 @@ def unquoted_candidate_block_ids(source: str, clauses: list[dict]) -> list[str]:
         if at == len(ranges) or ranges[at][0] >= block.end:
             pending.append(block.block_id)
     return pending
+
+
+# Explicit, persisted opt-in mode. Legacy enrichment remains compatible.
+SOURCE_ATTESTED_SKILL_MODE = "source_attested_projection_v1"
+
+
+def source_attested_skill_mode(job) -> bool:
+    # Only an application-owned mode marker activates the experimental route.
+    # Model-supplied scope/occurrence metadata cannot opt a legacy run in.
+    return job.get("required_skill_proof_mode") == SOURCE_ATTESTED_SKILL_MODE
+
+
+def exact_clause_quote(clause, source: str) -> str | None:
+    spans = clause.get("source_spans") or []
+    if len(spans) != 1 or not isinstance(spans[0], dict):
+        return None
+    span = spans[0]
+    start, end = span.get("start"), span.get("end")
+    if (span.get("source_field") != "description" or type(start) is not int or type(end) is not int
+            or not 0 <= start < end <= len(source) or source[start:end] != span.get("text")):
+        return None
+    return source[start:end]
+
+
+def literal_skill_mention(text: str, skill: str) -> bool:
+    text = " ".join(text.casefold().split())
+    skill = " ".join(skill.casefold().split())
+    # Letter/digit/code-symbol boundaries avoid matching C inside C++, SQL
+    # inside NoSQL, or a token inside a different compound expression.
+    return bool(skill and re.search(r"(?<![\w+#])" + re.escape(skill) + r"(?![\w+#])", text))
+
+
+def verified_skill_leaves(job):
+    """Yield authoritative typed leaf records with an exact source witness.
+
+    Never use a supplied flat-entity ID to manufacture a requirement.
+    """
+    source = str(job.get("description_cleaned") or job.get("description") or "")
+    for clause in job.get("mandatory_clauses") or []:
+        if (not isinstance(clause, dict) or clause.get("source_grounding") != "verified"
+                or clause.get("required") is not True or not clause.get("occurrence_id")
+                or clause.get("clause_type") not in {"required_skill", "technical"}
+                or clause.get("scope_kind") in {"job_condition", "application_instruction"}
+                or clause.get("compound_operator") or clause.get("child_occurrence_ids")):
+            continue
+        quote = exact_clause_quote(clause, source)
+        if quote is not None:
+            yield clause, quote
+
+
+def project_required_skill_entities(job):
+    """Associate each flat signal with at most one literal source occurrence.
+
+    Metadata is traceability, not support. Ambiguous or unlinked signals stay
+    available for retrieval/relevance but cannot mint a mandatory occurrence.
+    """
+    leaves = list(verified_skill_leaves(job))
+    projected = []
+    for entity in job.get("required_skill_entities") or []:
+        if not isinstance(entity, dict):
+            continue
+        entry = dict(entity)
+        entry.pop("source_requirement_id", None)
+        raw = str(entry.get("raw_text") or "").strip()
+        matches = {clause["occurrence_id"] for clause, quote in leaves if literal_skill_mention(quote, raw)}
+        if len(matches) == 1:
+            entry["source_requirement_id"] = next(iter(matches))
+            entry["proof_role"] = "source_projection"
+        else:
+            entry["proof_role"] = "relevance_only"
+        projected.append(entry)
+    return projected
+
+
+def compound_shared_scope_unverified(job, occurrence_id: str) -> bool:
+    """A bare child cannot prove unmodeled scope preceding/following a group.
+
+    Existing structured parent qualifiers use the scoped evaluator. Otherwise
+    only a connector-only group (plus a neutral requirement label) is fully
+    established by its bare children; leave richer shared scope partial.
+    """
+    source = str(job.get("description_cleaned") or job.get("description") or "")
+    clauses = {
+        str(c.get("occurrence_id")): c for c in job.get("mandatory_clauses") or []
+        if isinstance(c, dict) and c.get("occurrence_id") and c.get("source_grounding") == "verified"
+    }
+    child = occurrence_id
+    seen = set()
+    neutral = re.compile(r"(?:requirements?|required(?: skills)?|qualifications?|you (?:must )?have|must have|du (?:musst|hast))\s*:?", re.I)
+    while child not in seen:
+        seen.add(child)
+        parents = [c for c in clauses.values() if child in (c.get("child_occurrence_ids") or [])]
+        if not parents:
+            return False
+        # A graph with more than one parent has ambiguous inherited scope.
+        if len(parents) != 1:
+            return True
+        parent = parents[0]
+        if exact_clause_quote(parent, source) is None:
+            return True
+        if not ({k: v for k, v in (parent.get("qualifiers") or {}).items() if k not in {"parts", "required_parts"}}):
+            span = parent["source_spans"][0]
+            direct = [clauses.get(str(cid)) for cid in parent.get("child_occurrence_ids") or []]
+            if any(not c or exact_clause_quote(c, source) is None for c in direct):
+                return True
+            spans = [c["source_spans"][0] for c in direct]
+            prefix = source[span["start"]:min(s["start"] for s in spans)].strip(" \t\r\n.,:;()")
+            suffix = source[max(s["end"] for s in spans):span["end"]].strip(" \t\r\n.,:;()!?")
+            if (prefix and not neutral.fullmatch(prefix)) or suffix:
+                return True
+        child = str(parent["occurrence_id"])
+    return True
+
+
+def source_skill_requirement_contexts(job) -> list[str]:
+    """Return full source roots for downstream contextual summaries."""
+    source = str(job.get("description_cleaned") or job.get("description") or "")
+    clauses = {
+        str(c.get("occurrence_id")): c for c in job.get("mandatory_clauses") or []
+        if isinstance(c, dict) and c.get("occurrence_id") and c.get("source_grounding") == "verified"
+    }
+    parents = {str(cid): oid for oid, row in clauses.items() for cid in row.get("child_occurrence_ids") or []}
+    roots = []
+    for leaf, _ in verified_skill_leaves(job):
+        oid = str(leaf["occurrence_id"])
+        seen = set()
+        while oid in parents and oid not in seen:
+            seen.add(oid)
+            oid = parents[oid]
+        if oid in seen:
+            continue
+        quote = exact_clause_quote(clauses[oid], source)
+        if quote and quote not in roots:
+            roots.append(quote)
+    return roots

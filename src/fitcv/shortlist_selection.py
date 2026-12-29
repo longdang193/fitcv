@@ -2372,7 +2372,7 @@ def shortlist_assessment_job_inputs(job: Mapping[str, Any], identity: str) -> di
     """The job-side values used by evidence retrieval and requirement adaptation."""
     fields = (
         "raw_job_fingerprint", "job_family", "domain",
-        "required_skill_entities", "required_skills_canonical",
+        "required_skill_entities", "required_skills_canonical", "required_skill_proof_mode",
         "preferred_skill_entities", "preferred_skills_canonical", "responsibility_entities",
         "language_requirements", "required_languages", "languages",
         "education_requirements", "required_education", "education",

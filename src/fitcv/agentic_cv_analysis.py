@@ -33,6 +33,7 @@ from fitcv.contracts import (
     validate_stage_6_to_7_handoff,
 )
 from fitcv.enrich import normalize_experience_bounds
+from fitcv.requirement_source_blocks import source_attested_skill_mode, source_skill_requirement_contexts
 from fitcv.evidence import (
     _assess_requirement_support,
     _assess_responsibility_support,
@@ -187,12 +188,17 @@ def build_analysis_input_summary(job: dict[str, Any]) -> dict[str, Any]:
     if not required_skills:
         required_skills = list(job.get("required_skills") or [])
 
+    relevance_hints = required_skills if source_attested_skill_mode(job) else []
+    if source_attested_skill_mode(job):
+        required_skills = source_skill_requirement_contexts(job)
+
     preferred_skills = list(job.get("preferred_skills_canonical") or [])
     if not preferred_skills:
         preferred_skills = list(job.get("preferred_skills") or [])
 
     summary = {
         "required_skills": required_skills,
+        "skill_relevance_hints": relevance_hints,
         "preferred_skills": preferred_skills,
         "responsibilities": list(job.get("responsibilities") or []),
         "job_family": str(job.get("job_family") or ""),
@@ -1765,7 +1771,7 @@ def analyze_ranked_job(
             job.get("years_experience_max"),
         )
         gap_summary = compute_gap(
-            required_skills=job.get("required_skills") or [],
+            required_skills=[] if source_attested_skill_mode(job) else job.get("required_skills") or [],
             candidate_skills=_candidate_skill_names(profile),
             years_experience_min=normalized_years_bounds["min"],
             years_experience_max=normalized_years_bounds["max"],

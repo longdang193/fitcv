@@ -32,6 +32,7 @@ from typing import Iterator, Any, Callable, Mapping, NotRequired, TypedDict
 from pydantic import BaseModel as _BaseModel, Field as _Field, ValidationError as _ValidationError
 from fitcv.requirement_source_blocks import (
     complete_group_scope, quote_matches, render_source_blocks, source_blocks, unique_match, unquoted_candidate_block_ids,
+    SOURCE_ATTESTED_SKILL_MODE, source_attested_skill_mode, project_required_skill_entities,
 )
 from fitcv.config import (
     get_enrich_extraction_model,
@@ -1775,6 +1776,8 @@ def _source_quote_matches_at(pattern: re.Pattern[str], source: str, start: int, 
 def _attach_mandatory_clause_spans(
     description: str,
     clauses: list[dict[str, Any]],
+    *,
+    source_attested: bool = False,
 ) -> list[dict[str, Any]]:
     source = str(description or "")
     child_ids = {str(child) for clause in clauses for child in clause.get("child_occurrence_ids") or []}
@@ -1866,7 +1869,11 @@ def _attach_mandatory_clause_spans(
         # and duplicate-safe flat projection from recognizing the same fact.
         if (record.get("source_grounding") == "verified" and not record.get("occurrence_id")
                 and not record.get("compound_operator") and not record.get("child_occurrence_ids")
-                and (record.get("scope_kind") or any(span.get("source_block_id") for span in record["source_spans"]))):
+                # Generated compatibility fallbacks must retain their legacy
+                # identity so exact duplicate suppression can still remove them.
+                and not (record.get("clause_type") == "mandatory"
+                         and record.get("clause_id") == hashlib.sha256(f"mandatory\0{record['value']}".encode("utf-8")).hexdigest()[:16])
+                and (source_attested or record.get("scope_kind") or any(span.get("source_block_id") for span in record["source_spans"]))):
             anchored = [(span["start"], span["end"]) for span in record["source_spans"]
                         if type(span.get("start")) is int and type(span.get("end")) is int]
             identity = json.dumps({
@@ -2262,6 +2269,9 @@ _SOURCE_ATTESTATION_INSTRUCTIONS = (
     "retain one complete unsplit clause; never invent a logical group or promote isolated words. "
     "Scope_kind describes the role of the clause, not candidate eligibility. "
     "Only name skill_text when a single concrete skill anchor appears literally inside the complete skill clause. "
+    "Flat skill entities are relevance hints and may be linked to a source occurrence by the application; "
+    "they are not independent mandatory facts. Preserve a whole candidate requirement, its proficiency, "
+    "examples, and alternatives in mandatory_clauses, rather than emitting example tools as distinct mandatory skills. "
     "Supply qualifiers only where the source quote supports them, and preserve the original wording in value "
     "rather than translating or dropping modality, experience level, duration, discipline or other conditions. "
     "Before returning, walk every line in each candidate requirement zone in order. Retain all distinct source "
@@ -2761,6 +2771,8 @@ def merge_scraped_and_enriched(
     location_description_backed = enriched.get("actual_location_description_backed") is not False and (
         _has_description_backed_location(enriched.get("actual_location"), source_description)
     )
+    source_attested = (get_enrich_extraction_prompt_id(cfg) == SOURCE_ATTESTED_PROMPT_ID
+                       or source_attested_skill_mode(enriched))
     mandatory_clauses = _attach_mandatory_clause_spans(
         source_description,
         _canonical_mandatory_clause_records(
@@ -2772,6 +2784,7 @@ def merge_scraped_and_enriched(
                 *_text_fact_list(enriched.get("employment_constraints")),
             ],
         ),
+        source_attested=source_attested,
     )
 
     mandatory_clauses = _grounded_clause_modalities(_dedupe_grounded_fallbacks(mandatory_clauses))
@@ -2899,6 +2912,9 @@ def merge_scraped_and_enriched(
         merged, config, source_description=source_description
     )
     _apply_job_semantic_snapshot(merged, merged, cfg)
+    if source_attested:
+        merged["required_skill_proof_mode"] = SOURCE_ATTESTED_SKILL_MODE
+        merged["required_skill_entities"] = project_required_skill_entities(merged)
     valid_skill_aliases = {comparison_key(value) for field in ("required_skills", "preferred_skills") for value in merged[field]}
     valid_skill_aliases.update(comparison_key(entity.get("raw_text", "")) for field in ("required_skill_entities", "preferred_skill_entities") for entity in merged[field] if isinstance(entity, Mapping))
     merged["mapping_suggestions"] = [suggestion for suggestion in merged["mapping_suggestions"] if isinstance(suggestion, Mapping) and comparison_key(suggestion.get("alias", "")) in valid_skill_aliases]
@@ -2982,6 +2998,7 @@ def _cached_structured_row_to_enriched_payload(row: dict[str, Any]) -> dict[str,
         "raw_job_fingerprint": row.get("raw_job_fingerprint"),
         "enrich_contract_fingerprint": row.get("enrich_contract_fingerprint"),
         "enrich_reuse_status": row.get("enrich_reuse_status"),
+        **({"required_skill_proof_mode": row["required_skill_proof_mode"]} if row.get("required_skill_proof_mode") else {}),
     }
 
 
@@ -3757,6 +3774,8 @@ def _map_to_run_structured_jobs_row(
         mapped["company_name_attribution"] = dict(row["company_name_attribution"])
     if row.get("enrichment_diagnostics"):
         mapped["enrichment_diagnostics"] = list(row["enrichment_diagnostics"])
+    if row.get("required_skill_proof_mode"):
+        mapped["required_skill_proof_mode"] = row["required_skill_proof_mode"]
     return mapped
 
 

@@ -26,6 +26,7 @@ from typing import Any, Mapping
 
 from fitcv.candidate import canonical_candidate_checksum, runtime_profile_value
 from fitcv.language_requirements import attested_cefr_range_levels
+from fitcv.requirement_source_blocks import source_attested_skill_mode
 
 
 RANKING_AI_SCORE_PROMPT_SCHEMA_VERSION = "ranking_ai_score_prompt_v2"
@@ -919,9 +920,11 @@ def build_requirement_occurrences(
                     item["source_requirement_id"] = default_source
             raw_items.append(item)
 
-    add_values(job.get("required_skill_entities"), "required", "required_skill")
-    if not job.get("required_skill_entities"):
-        add_values(job.get("required_skills") or job.get("required_skills_canonical"), "required", "required_skill")
+    source_attested = source_attested_skill_mode(job)
+    if not source_attested:
+        add_values(job.get("required_skill_entities"), "required", "required_skill")
+        if not job.get("required_skill_entities"):
+            add_values(job.get("required_skills") or job.get("required_skills_canonical"), "required", "required_skill")
     add_values(job.get("responsibility_entities") or job.get("responsibilities"), "duties", "responsibility")
     add_values(job.get("mandatory_clauses"), "required", "mandatory_clause")
     add_values(job_language_requirements(job), "required", "language")
@@ -940,7 +943,8 @@ def build_requirement_occurrences(
         "required",
         "certification",
     )
-    add_values(job.get("technical_requirements") or job.get("required_technical_skills"), "required", "technical")
+    if not source_attested:
+        add_values(job.get("technical_requirements") or job.get("required_technical_skills"), "required", "technical")
     add_values(job.get("preferred_skill_entities"), "preferred", "preferred_skill")
     if not job.get("preferred_skill_entities"):
         add_values(job.get("preferred_skills") or job.get("preferred_skills_canonical"), "preferred", "preferred_skill")
