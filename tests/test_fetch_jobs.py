@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import os
 import subprocess
 import sys
 from pathlib import Path
@@ -15,12 +16,19 @@ def _long_description(prefix: str = "job") -> str:
     return " ".join(f"{prefix}{index}" for index in range(50))
 
 
-def test_direct_script_entrypoint_can_load_sibling_helper() -> None:
+@pytest.mark.parametrize("entrypoint", [
+    ["scripts/fetch_jobs.py"],
+    ["-m", "scripts.fetch_jobs"],
+])
+def test_direct_script_entrypoint_can_load_sibling_helper(entrypoint: list[str]) -> None:
+    # Test the actual CLI without inheriting pytest's source import path.
+    env = {key: value for key, value in os.environ.items() if key != "PYTHONPATH"}
     result = subprocess.run(
-        [sys.executable, "scripts/fetch_jobs.py", "--help"],
+        [sys.executable, *entrypoint, "--help"],
         check=False,
         capture_output=True,
         text=True,
+        env=env,
     )
 
     assert result.returncode == 0

@@ -21,9 +21,14 @@ from urllib.error import HTTPError, URLError
 from urllib.parse import quote, urlencode, urlsplit, urlunsplit
 from urllib.request import Request, urlopen
 
-from fitcv.ingest import validate_job_schema
-from fitcv.normalize import normalize_job
-from fitcv.verified_posting_identity import consolidate_verified_postings
+# Direct and module-mode CLI invocations must use this checkout's package,
+# not a stale editable installation from another FitCV worktree.
+if __name__ == "__main__":
+    sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
+
+from fitcv.ingest import validate_job_schema  # noqa: E402
+from fitcv.normalize import normalize_job  # noqa: E402
+from fitcv.verified_posting_identity import consolidate_verified_postings  # noqa: E402
 
 try:
     import scripts.fetch_workingstudentjobs as workingstudentjobs
