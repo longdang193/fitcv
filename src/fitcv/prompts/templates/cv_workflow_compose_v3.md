@@ -22,7 +22,7 @@ $cv_content_schema
 
 Disabled sections take precedence over general template guidance. When Summary is disabled, omit it or return null; otherwise a missing, blank or non-text summary is rejected. Omit skills from the JSON when Skills is disabled.
 
-When a profile record has `evidence_refs_group`, use the exact list with that key in profile `evidence_ref_groups`; it is equivalent to an inline `evidence_refs` list, not an additional claim.
+When a profile record has `evidence_refs_group`, use the exact list with that key in profile `evidence_ref_groups`; it is equivalent to an inline `evidence_refs` list, not an additional claim. If the profile has an evidence_ref_index array, integer entries in evidence_refs and evidence_ref_groups are zero-based positions in that array; each position is the exact original evidence reference string, not a new identity.
 
 ## Original job description
 $description
@@ -44,6 +44,8 @@ $selected_evidence
 $evidence_selection_summary
 
 A gap with `coverage_ref` belongs to the confirmed gap/unknown list and refers to the identical state by `occurrence_id` in that named coverage collection; it is not resolved or omitted. Evidence findings may group identical facts under `evidence_ids`; the listed IDs all share the displayed state and qualifiers. Evidence manifest and requirement-coverage rows may group identical facts with `occurrence_ids` (all listed occurrences share the exact row facts); when `requirement_ids_equal_occurrence_ids` is true, each occurrence ID is also its requirement ID. For distinct IDs, `occurrence_links` preserves explicit occurrence/requirement ID pairs, never a cross-product. Treat every listed link as a separate exact relation. In the requirement context, an `evidence_ids_group` or `occurrence_ids_group` names its exact list in `proof_id_groups`, equivalent to the corresponding inline ID list. Treat an incomplete evidence manifest or invalid references as an integrity limitation, not positive proof. References in ranking_conflicting_evidence_ids explain a conflict in requirement context; never use them as proof that the disputed requirement is met. A reference can still support a different, independently grounded claim. Use ranking_evidence_qualifier_gaps to identify the specific requirement and any parent requirement; do not imply that an unmet qualifier is satisfied.
+
+Each selected evidence row's field_groups maps a field name to the exact original value in the requirement context's evidence_field_groups table. These values belong to that evidence row only; they do not imply shared support or qualifier decisions. All evidence IDs and row-specific proof decisions remain separate.
 
 ## Job requirement context
 $requirement_context

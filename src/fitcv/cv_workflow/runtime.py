@@ -11,7 +11,7 @@ from uuid import uuid4
 from pydantic import BaseModel, ConfigDict, Field, ValidationError, field_validator, model_validator
 
 from fitcv.cv_workflow.checks import check_markdown, check_template_markdown
-from fitcv.cv_workflow.proof_packet import MAX_CV_PROMPT_BYTES, compact_cv_profile, compact_json, cv_prompt_proof_packet
+from fitcv.cv_workflow.proof_packet import MAX_CV_PROMPT_BYTES, compact_cv_profile, compact_json, cv_prompt_proof_packet, index_profile_evidence_refs
 from fitcv.cv_workflow.graph import (
     DEFAULT_MAX_ROUNDS,
     CvCompositionRejected,
@@ -201,13 +201,23 @@ def _invoke_agent(
     if cancellation_callback is not None:
         cancellation_callback()
     template_composer = prompt_id == _STRUCTURED_COMPOSE_PROMPT
-    values = _prompt_values(state, config, prompt_resources)
+    # The researcher only consumes the JD and source label. Do not pack the
+    # large candidate profile and proof just to render a JD-only prompt.
+    if prompt_id == "cv_workflow.research.v1":
+        values = {
+            "title": state.get("job_title", ""),
+            "description": state.get("job_description", ""),
+            "job_source_url": state.get("job_source_url", ""),
+            "job_source_label": state.get("job_source_label", ""),
+        }
+    else:
+        values = _prompt_values(state, config, prompt_resources)
     contract = CvTemplateContent if template_composer else ValidationVerdict if structured else None
     if template_composer:
         values["cv_content_schema"] = _CV_SOURCE_SELECTION_SCHEMA
         profile = {key: value for key, value in values["candidate_profile"].items() if key not in _FIXED_PROFILE_KEYS}
         source_catalog = source_catalog if source_catalog is not None else CvSourceCatalog(profile, config)
-        values["candidate_profile"] = compact_json(compact_cv_profile(source_catalog.prompt_profile(profile)))
+        values["candidate_profile"] = compact_json(index_profile_evidence_refs(compact_cv_profile(source_catalog.prompt_profile(profile))))
         values["section_policy"] = json.dumps(source_catalog.section_policy())
         # Keep the draft body even when Summary is disabled; never echo contact
         # details or either form of the independently rendered languages block.
@@ -221,7 +231,7 @@ def _invoke_agent(
         if prompt_id == _STRUCTURED_VALIDATOR_PROMPT:
             profile = values["candidate_profile"]
             source_catalog = source_catalog if source_catalog is not None else CvSourceCatalog(profile, config)
-            values["candidate_profile"] = compact_json(compact_cv_profile(profile))
+            values["candidate_profile"] = compact_json(index_profile_evidence_refs(compact_cv_profile(profile)))
             values["section_policy"] = json.dumps({
                 **source_catalog.section_policy(),
                 "rendered_language_labels": source_catalog.rendered_language_labels(profile),
