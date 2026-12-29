@@ -435,6 +435,50 @@ def test_failed_regeneration_preserves_prior_terminal_markdown_status(tmp_path, 
     assert second["last_attempt_error"] == "cv_workflow.compose.v1:agent_failed" or "compose" in second["last_attempt_error"]
 
 
+def test_failed_regeneration_keeps_attempt_usage_and_packet_guard_separate(tmp_path, monkeypatch) -> None:
+    import json
+    from fitcv.cv_workflow import runtime
+
+    failing = False
+    old_observation = {"prompt_id": "original", "evidence": {"status": "succeeded"}}
+    new_observation = {"prompt_id": "cv_workflow.research.v1", "evidence": {"status": "succeeded"}}
+
+    def invoke(prompt_id, _state, _config, **kwargs):
+        if prompt_id.endswith("validate.v1"):
+            return {"verdict": "REVIEW_REQUIRED", "corrections": ["Check source."], "warnings": []}
+        if prompt_id.endswith("research.v1"):
+            kwargs["runtime_observations"].append(new_observation if failing else old_observation)
+        if prompt_id.endswith("compose.v1") and failing:
+            raise runtime.CvProofPacketTooLarge(prompt_id, 700000, 655360)
+        return {"text": "# Candidate\n\n## Summary\nGrounded."}
+
+    monkeypatch.setattr(runtime, "_invoke_agent", invoke)
+    kwargs = {
+        "job": {"job_id": "guard-preserve", "title": "Analyst", "description": "Build reports."},
+        "profile": {"name": "Candidate"},
+        "config": {},
+        "artifact_dir": tmp_path,
+    }
+    first = runtime.run_cv_workflow(**kwargs)
+    # A missing stage checkpoint forces a new research call without invalidating
+    # the checksum-verified prior terminal artifact.
+    (tmp_path / "workflow_stages.json").unlink()
+    failing = True
+    second = runtime.run_cv_workflow(**kwargs, force_regenerate=True)
+    saved = json.loads((tmp_path / "workflow.json").read_text(encoding="utf-8"))
+    assert first["outcome"] == second["outcome"] == "review_required"
+    assert first["cv_sha256"] == second["cv_sha256"]
+    assert saved["attempt_id"] == first["attempt_id"]
+    assert saved["last_attempt_id"] != saved["attempt_id"]
+    assert saved["llm_runtime_observations"] == [old_observation]
+    assert saved["last_attempt_llm_runtime_observations"] == [new_observation]
+    assert second["llm_runtime_observations"] == [new_observation]
+    assert saved["last_attempt_error_code"] == "proof_packet_too_large"
+    assert saved["last_attempt_error_facts"] == {
+        "prompt_id": "cv_workflow.compose.v1", "prompt_bytes": 700000, "limit_bytes": 655360,
+    }
+
+
 def test_markdown_and_pending_pdf_are_persisted_before_renderer(tmp_path, monkeypatch) -> None:
     import json
     from fitcv.cv_workflow import runtime

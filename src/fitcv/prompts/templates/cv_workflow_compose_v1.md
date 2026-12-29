@@ -12,6 +12,8 @@ If revising, address every mandatory deterministic failure and material Validato
 
 Return only complete raw Markdown. No code fence, introductory commentary, JSON, audit metadata, or tailoring notes. Use the exact reference syntax. Never emit reference placeholders or unavailable details.
 
+A gap with `coverage_ref` belongs to the confirmed gap/unknown list and refers to the identical state by `occurrence_id` in the named coverage collection; it is not resolved or omitted. Evidence findings may group identical facts under `evidence_ids`. Evidence manifest and requirement-coverage rows may group identical facts with `occurrence_ids`; when `requirement_ids_equal_occurrence_ids` is true, each occurrence ID is also its requirement ID. For distinct IDs, `occurrence_links` preserves explicit occurrence/requirement ID pairs, never a cross-product. Treat every listed link as a separate exact relation. In the requirement context, an `evidence_ids_group` or `occurrence_ids_group` names its exact list in `proof_id_groups`, equivalent to the corresponding inline ID list. Treat incomplete evidence manifests, invalid references, contradictory evidence and unmet qualifiers as limitations, not positive proof.
+
 ## Original job description
 $description
 

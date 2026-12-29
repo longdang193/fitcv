@@ -199,3 +199,20 @@ def test_many_source_backed_occurrence_links_fit_packet_without_dropping_relatio
     assert sum(len(group_table[row["occurrence_ids_group"]]) if "occurrence_ids_group" in row
                else len(row.get("occurrence_ids", [row.get("occurrence_id")])) for row in coverage) == 96*24
     assert sum(row.get("contradiction") is True for row in coverage) == 96
+
+def test_legacy_prompt_contracts_explain_compacted_proof_fields():
+    from fitcv.cv_workflow import runtime
+    from fitcv.prompts.renderer import render_prompt
+
+    ids = ["occurrence-" + str(i) for i in range(12)]
+    state = {"job_title": "Analyst", "job_description": "Build reports.", "requirement_context": {
+        "first": {"evidence_ids": ids},
+        "second": {"occurrence_ids": ids},
+    }}
+    values = runtime._prompt_values(state, {})
+    assert '"proof_id_groups"' in values["requirement_context"]
+    for prompt_id in ("cv_workflow.compose.v1", "cv_workflow.validate.v1"):
+        rendered = render_prompt(prompt_id, values).text
+        for field in ("occurrence_links", "requirement_ids_equal_occurrence_ids", "proof_id_groups", "evidence_ids_group"):
+            assert f"`{field}`" in rendered
+        assert "never a cross-product" in rendered

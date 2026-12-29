@@ -17,6 +17,13 @@ from fitcv.llm_runtime import LlmAdapterResponse
 from fitcv.runtime_routing import LlmRouting
 
 
+def _composer_check_failures(prompt: str) -> str:
+    """Inspect reported failures, not static instructions in the prompt."""
+    return prompt.rsplit("\n## Mandatory deterministic check failures\n", 1)[1].split(
+        "\n## Independent Validator corrections", 1
+    )[0].strip()
+
+
 def test_30_synthetic_jobs_obey_the_cv_template(tmp_path, monkeypatch) -> None:
     profile = {
         "name": "Alex Example",
@@ -78,7 +85,7 @@ def test_30_synthetic_jobs_obey_the_cv_template(tmp_path, monkeypatch) -> None:
             }
             if "Case: revision" in request.prompt:
                 revision_requests.append(request.prompt)
-                if "mycvs_summary_over_50_words" not in request.prompt:
+                if "mycvs_summary_over_50_words:51" not in _composer_check_failures(request.prompt):
                     value["summary"] = "Long " * 51
             if force_bad_refs or "Case: unknown-ref\n" in request.prompt:
                 value["projects"][0]["source_ref"] = "experience-1"
@@ -157,7 +164,8 @@ def test_30_synthetic_jobs_obey_the_cv_template(tmp_path, monkeypatch) -> None:
     assert result["revision_count"] == 2
     assert calls[revision_call_start:] == ["research", "compose", "compose", "validate"]
     assert len(revision_requests) == 2
-    assert "mycvs_summary_over_50_words:51" in revision_requests[1]
+    assert "mycvs_summary_over_50_words" not in _composer_check_failures(revision_requests[0])
+    assert "mycvs_summary_over_50_words:51" in _composer_check_failures(revision_requests[1])
     assert len(rendered) == 32  # The first draft never reached the renderer.
 
     before_invalid = len(rendered)
@@ -248,7 +256,9 @@ def test_workflow_checks_enabled_summary_and_sanitizes_composer_collections(
         if "Structured CV Composer" in request.prompt:
             calls.append("compose")
             body = request.prompt.split("## Candidate profile for content selection\n", 1)[1]
-            payload = json.loads(body.split("\n## Pipeline-selected supporting evidence", 1)[0].strip())
+            profile_block = body.split("\n## Pipeline-selected supporting evidence", 1)[0].lstrip()
+            # The profile JSON is followed by evidence-group guidance, not JSON.
+            payload, _ = json.JSONDecoder().raw_decode(profile_block)
             assert payload["experiences"] == [{
                 "role": "Canonical role", "skills": ["Cross-section evidence"], "cv_ref": "experience-1",
             }]
