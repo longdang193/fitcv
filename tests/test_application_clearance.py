@@ -169,3 +169,77 @@ def test_verified_explicit_source_quote_types_an_unfamiliar_skill_gap():
     unverifiable = _classify("General data duties.", [note], clauses=[_requirement(quote)])
     assert unverifiable["application_requirements"] == [note]
     assert unverifiable["application_requirement_assessments"][0]["classification"] == "review_required"
+
+@pytest.mark.parametrize("quote", [
+    "Deutschkenntnisse auf C1-Niveau",
+    "Englischkenntnisse auf B2-Niveau",
+    "Mindestens Niveau C1",
+])
+def test_language_advisory_cannot_clear_a_verified_cefr_requirement(quote):
+    note = (
+        "German is recorded as B1 and rendered as “German (intermediate),” which is an honest display. "
+        "Assess whether that level meets the employer’s needs; the JD does not specify a German-level threshold."
+    )
+    fields = _classify(quote, [note], clauses=[_requirement(quote)])
+    assert fields["application_requirements"] == [note]
+    assert fields["application_informational_warnings"] == []
+    assessment = fields["application_requirement_assessments"][0]
+    assert assessment["classification"] == "source_required_review"
+    assert assessment["source_evidence"] == [{"quote": quote, "occurrence_id": "r1"}]
+
+
+def test_language_metadata_blocks_advisory_clearance_even_without_keyword():
+    note = "German is not established by the profile; verify these separately."
+    quote = "Ability to communicate effectively"
+    fields = _classify(quote, [note], language=[{
+        "language": "German", "requirement_type": "required", "extraction_status": "complete",
+        "evidence": [{"source_field": "description", "text": quote}],
+    }])
+    assert fields["application_requirements"] == [note]
+    assert not fields["application_informational_warnings"]
+
+
+@pytest.mark.parametrize("note", [
+    "The profile records an ongoing Master's degree but lacks Python experience. Any enrollment proof requested by the employer must be provided separately; the CV alone does not establish documentary proof.",
+    "Provide enrollment proof if requested. The CV records an ongoing Master's degree but lacks Python experience but does not itself establish documentary proof of enrollment.",
+    "Provide enrollment proof if requested. The CV’s current Master's degree but lacks Python experience entry is supported by the profile, but enrollment-document evidence is not supplied here.",
+])
+def test_enrollment_advisory_with_embedded_material_gap_still_requires_review(note):
+    quote = "Python experience is required."
+    fields = _classify(quote, [note], clauses=[_requirement(quote)])
+    assert fields["application_requirements"] == [note]
+    assert not fields["application_informational_warnings"]
+
+
+@pytest.mark.parametrize("note", [
+    "Provide enrollment proof if requested. The CV records an ongoing M.Sc. in Operations Research but does not itself establish documentary proof of enrollment.",
+    "Provide enrollment proof if requested. The CV’s current Master's degree in Business Analytics entry is supported by the profile, but enrollment-document evidence is not supplied here.",
+])
+def test_fixed_enrollment_advisory_with_degree_label_remains_informational(note):
+    fields = _classify("Analyze data.", [note])
+    assert not fields["application_requirements"]
+    assert fields["application_informational_warnings"] == [note]
+
+
+@pytest.mark.parametrize("source", [
+    "Please submit a cover letter. Portfolio optional.",
+    "Please submit a cover letter; a portfolio is optional.",
+    "A portfolio is optional. Please submit a cover letter.",
+    "Please submit a cover letter if applicable; submit relevant certificates.",
+])
+def test_required_document_request_survives_separate_optional_clause(source):
+    fields = _classify(source, [])
+    assert len(fields["application_requirements"]) == 1
+    item = fields["application_requirement_assessments"][0]
+    assert item["classification"] == "source_required_review"
+    expected = "relevant certificates" if "certificates" in source else "cover letter"
+    assert expected in item["source_evidence"][0]["quote"]
+
+
+@pytest.mark.parametrize("source", [
+    "Please submit a cover letter if applicable.",
+    "Optional: provide an enrollment certificate.",
+    "Please provide a current transcript if requested.",
+])
+def test_optional_modifier_in_document_clause_does_not_create_requirement(source):
+    assert not _classify(source, [])["application_requirements"]

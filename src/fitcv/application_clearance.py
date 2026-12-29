@@ -31,7 +31,9 @@ _TOPICS = {
     "documents": (r"\b(?:supporting materials|supporting documents|external materials|external application|application materials|application.documents|documentation|certificates?|transcript)\b",
               r"\b(?:certificates?|transcripts?|supporting documents|application documents|zeugnisse?|notenspiegel|bewerbungsunterlagen)\b"),
     "language": (r"\b(?:german|english|mandarin|language (?:level|label|proficiency|expectation)|fluency)\b",
-              r"\b(?:german|deutsch|english|englisch|mandarin|chinese|chinesisch)\b"),
+              r"\b(?:german|deutsch|english|englisch|mandarin|chinese|chinesisch)"
+              r"(?:kenntnisse|sprachkenntnisse|sprachig(?:e[rmns]?)?)?\b|"
+              r"\b(?:sprachkenntnisse|sprachniveau|language (?:skills?|proficiency|level)|CEFR|GER|[ABC][12])\b"),
 }
 _PATTERNS = {key: (re.compile(note, re.I), re.compile(source, re.I))
              for key, (note, source) in _TOPICS.items()}
@@ -99,6 +101,36 @@ def _routine_vocabulary(message: str) -> bool:
     # names, technical skills, numbers and constraints cannot pass.
     words = re.findall(r"[\w]+(?:'[\w]+)?", message.casefold().replace("’", "'"))
     return bool(words) and all(word in _ROUTINE_WORDS for word in words)
+
+# Recognize only a degree label inside the fixed advisory, not an arbitrary
+# sentence that may carry an independently material qualification gap.
+_ENROLLMENT_ADVISORIES = tuple(re.compile(pattern, re.I) for pattern in (
+    r"Provide enrollment proof if requested\. The CV records (?P<label>.+?) but does not itself establish documentary proof of enrollment\.",
+    r"Provide enrollment proof if requested\. The CV['’]s current (?P<label>.+?) entry is supported by the profile, but enrollment-document evidence is not supplied here\.",
+    r"The profile records an ongoing (?P<label>.+?)\. Any enrollment proof requested by the employer must be provided separately; the CV alone does not establish documentary proof\.",
+))
+_DEGREE_LABEL = re.compile(
+    r"(?i:(?:an? )?(?:ongoing |current )?(?:[MB][. ]?Sc\.?|[MB][. ]?A\.?|Ph\.?D\.?|"
+    r"Master(?:['’]s)?|Bachelor(?:['’]s)?|doctoral)(?: (?:degree|studies|program(?:me)?))?)"
+    # Field name: title-cased words, with conventional lowercase connectors.
+    r"(?: (?:in|of) (?:[A-Z][\w-]*|and|of|in|for|the)(?: (?:[A-Z][\w-]*|and|of|in|for|the)){0,12})?"
+)
+_DEGREE_LABEL_RISK = re.compile(
+    r"\b(?:but|although|however|except|unless|no|not|never|cannot|without|"
+    r"lack\w*|miss\w*|unknown|unconfirmed|unverified|unmet|insufficient|unable|"
+    r"experience|skills?|qualifications?|requirements?|prerequisites?|"
+    r"require[ds]?|must|eligible|eligibility)\b", re.I
+)
+
+
+def _conditional_enrollment_advisory(message: str) -> bool:
+    for pattern in _ENROLLMENT_ADVISORIES:
+        match = pattern.fullmatch(message)
+        if match:
+            label = match.group("label")
+            return bool(_DEGREE_LABEL.fullmatch(label) and not _DEGREE_LABEL_RISK.search(label))
+    return False
+
 
 def _text(value: Any) -> str:
     return re.sub(r"\s+", " ", str(value or "")).strip()
@@ -177,6 +209,10 @@ def assess_application_requirements(
     raw_source = str(job.get("description_cleaned") or job.get("description") or "")
     source = _text(raw_source)
     anchors = _source_anchors(job, source)
+    language_requirement_present = any(
+        isinstance(requirement, Mapping) and requirement.get("requirement_type") == "required"
+        for requirement in job.get("language_requirements") or []
+    )
     assessments: list[dict[str, Any]] = []
     objectives = set(objective_notes)
     for note in dict.fromkeys([*notes, *objective_notes]):
@@ -210,14 +246,16 @@ def assess_application_requirements(
             # Only known routine topics with no corresponding posting evidence.
             # Unknown or mixed ungrounded claims remain reviewable. Grade-only
             # notices and conditional application paperwork fit this subset.
-            if all(not _PATTERNS[topic][1].search(source) for topic in topics):
+            if (all(not _PATTERNS[topic][1].search(source) for topic in topics)
+                    and not ("language" in topics and language_requirement_present)):
                 classification = "informational"
                 reason = "routine_advisory_no_matching_source_requirement"
         # A note about absence of a language threshold is routine only when
         # the posting contains no language mention and all other words describe
         # an honest display/confirmation, not another qualification.
         if (note not in objectives and source and topics == ["language"]
-                and not matches and not _PATTERNS["language"][1].search(source)
+                and not matches and not language_requirement_present
+                and not _PATTERNS["language"][1].search(source)
                 and re.search(r"\b(?:does not specify|no (?:stated|specified))\b.{0,50}\b(?:threshold|level)\b", message, re.I)
                 and not re.search(r"\b(?:below|unmet|must|fluen(?:t|cy)|C2|C1|experience|skill|qualification|degree|employment|availability|permit)\b", message, re.I)
                 and _routine_vocabulary(re.sub(
@@ -233,14 +271,7 @@ def assess_application_requirements(
                 and "enrollment_document" in topics and not matches
                 and not _PATTERNS["enrollment_document"][1].search(source)
                 and not _PATTERNS["documents"][1].search(source)
-                and not re.search(r"\b(?:semester|duration|contract|eligibility|mandatory|"
-                                  r"qualification|does not (?:satisfy|meet)|not (?:enrolled|eligible))\b", message, re.I)
-                and re.fullmatch(
-                    r"(?:Provide enrollment proof if requested\. The CV records .+? but does not itself establish documentary proof of enrollment\.|"
-                    r"Provide enrollment proof if requested\. The CV.s current .+? entry is supported by the profile, but enrollment-document evidence is not supplied here\.|"
-                    r"The profile records an ongoing .+?\. Any enrollment proof requested by the employer must be provided separately; the CV alone does not establish documentary proof\.)",
-                    message, re.I,
-                )):
+                and _conditional_enrollment_advisory(message)):
             classification = "informational"
             reason = "conditional_enrollment_document_not_requested_by_posting"
         assessments.append({
@@ -254,10 +285,13 @@ def assess_application_requirements(
     # The source itself can name requested documents overlooked by the model.
     # This is not a new screening gate. Require a literal instruction, avoid
     # inferring that the person has or has not already submitted the item.
-    for line in raw_source.splitlines():
-        line_text = _text(line)
-        match = _DOCUMENT_REQUEST.search(line_text)
-        if not match or _OPTIONAL_SOURCE.search(line_text):
+    # Optional wording in a separate sentence or semicolon-delimited clause
+    # cannot suppress a document request. Keep closely connected clauses intact
+    # so a condition on the request itself still applies.
+    for clause in re.split(r"\r?\n|;|(?<=[.!?])\s+", raw_source):
+        clause_text = _text(clause)
+        match = _DOCUMENT_REQUEST.search(clause_text)
+        if not match or _OPTIONAL_SOURCE.search(clause_text):
             continue
         quote = match.group()
         if any(quote.casefold() in entry["quote"].casefold()
