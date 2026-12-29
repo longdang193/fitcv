@@ -8,6 +8,7 @@ from typing import Any
 
 from fitcv.evidence import _assess_requirement_support, _parse_requirement_qualifiers
 from fitcv.rule_filter import canonicalize_skill
+from fitcv.source_clause_context import source_clause_context, strip_source_bullet
 
 _SKILL_PREFIX = re.compile(r"^(?:sicherer umgang mit|sicher in|sicher im umgang(?: mit)?|gute kenntnisse in|proficiency in|confident use of|very proficient use of)\s+", re.I)
 _OFFICE = re.compile(
@@ -58,13 +59,11 @@ def standalone_clause_quotes(job: Mapping[str, Any]):
         if (span.get("source_field") != "description" or type(start) is not int or type(end) is not int
                 or not 0 <= start < end <= len(source) or source[start:end] != quote_text):
             continue
-        line_start = source.rfind("\n", 0, start) + 1
-        line_end = source.find("\n", end)
-        prefix = source[line_start:start].strip()
-        suffix = source[end:line_end if line_end != -1 else len(source)].strip()
+        context = source_clause_context(source, start, end)
+        suffix = context.suffix.strip()
         # Only a neutral bullet/affirmative sentence start; trailing text
         # is permissible after an actual sentence terminator, not comma/AND.
-        prefix = prefix.lstrip("-*\u2022\u25aa\u25cf").strip().casefold()
+        prefix = strip_source_bullet(context.prefix).casefold()
         # A non-negated enumeration can independently attest an explicit
         # suite component, but never a complete proficiency claim.
         office_quote = _office_identity(re.sub(r"^(?:du bist|you are) ", "", _wording(quote_text)))
@@ -79,15 +78,7 @@ def standalone_clause_quotes(job: Mapping[str, Any]):
             continue
         if suffix not in {"", ".", ";"} and not quote_ends_sentence and not suffix.startswith(". ") and not (list_member and suffix.startswith(";")):
             continue
-        # Avoid optional/negated sections even if a model labels a bullet required.
-        previous = ""
-        for prior in reversed(source[:line_start].splitlines()):
-            prior = prior.strip()
-            if not prior or prior.startswith(("-", "*", "\u2022", "\u25aa", "\u25cf")):
-                continue
-            previous = prior.rstrip(":").casefold()
-            break
-        if previous in {"preferred", "optional", "nice to have", "preferred qualifications", "w\u00fcnschenswert", "von vorteil", "idealerweise", "not required"}:
+        if context.unsafe_wrapped_scope(required=True, terminated=quote_ends_sentence or suffix.endswith((".", "!", "?"))):
             continue
         value = _wording(c.get("value") or c.get("text") or c.get("raw_text"))
         quote = _wording(quote_text)

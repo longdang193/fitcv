@@ -425,3 +425,65 @@ def test_structural_skill_question_and_postposed_negation_are_not_proof():
     for source, quote in [("Python. Not required", "Python."), ("Python?", "Python?")]:
         clause = _clause("skill", "Python", clause_type="qualification", source_spans=[{"source_field": "description", "start": 0, "end": len(quote), "text": quote}])
         assert not list(proof.candidates(_job("control", "Analyst", [clause], description_cleaned=source)))
+
+
+def test_soft_wrapped_skill_fragments_and_optional_heading_do_not_prove_core():
+    profile = _profile()
+    sources = ["Python\nand Kubernetes", "Python\nis not required", "Preferred skills:\n- Python", "Optional qualifications:\nSQL\nPython"]
+    jobs = []
+    for i, source in enumerate(sources):
+        start = source.index("Python")
+        cl = _clause(f"wrapped-{i}", "Python", clause_type="qualification", source_spans=[{"source_field": "description", "start": start, "end": start+6, "text": "Python"}])
+        jobs.append(_job(f"wrapped-{i}", "Analyst internship", [cl], description_cleaned=source))
+    admitted, _ = _run(profile, jobs)
+    assert all(row["coverage"]["states"][0]["state"] == "U" for row in admitted), [(row["job_url"],row["coverage"]["states"][0]["state"]) for row in admitted]
+
+
+def test_wrapped_job_duration_does_not_remove_candidate_availability_obligation():
+    word = "Praktikumsdauer von 6 Monaten"
+    source = word + "\nund du musst sechs Monate verfuegbar sein"
+    clause = _clause("duration", word, clause_type="employment_constraint", source_spans=[{"source_field": "description", "start": 0, "end": len(word), "text": word}])
+    admitted, _ = _run(_profile(), [_job("availability", "Analyst internship", [clause], description_cleaned=source)])
+    state = admitted[0]["coverage"]["states"][0]
+    assert state["category"] == "required" and state["state"] == "U"
+
+
+def test_preferred_field_list_cannot_swallow_mandatory_remaining_enrollment_duration():
+    word = "Currently enrolled university student"
+    source = word + ", ideally in engineering, enrolled through next summer"
+    clause = _clause("enroll-remain", word, clause_type="education", source_spans=[{"source_field": "description", "start": 0, "end": len(word), "text": word}])
+    admitted, _ = _run(_profile(), [_job("enrollment-remaining", "Analyst internship", [clause], description_cleaned=source)])
+    assert admitted[0]["coverage"]["states"][0]["state"] == "U"
+
+
+def test_structural_source_boundary_preserves_independent_bullets_and_rejects_wrapped_proficiency():
+    examples = [
+        ("Requirements:\n- Python\n- Kubernetes", "S"),
+        ("Python.\nKubernetes", "S"),
+        ("Preferred skills:\n- SQL.\n- Python", "U"),
+        ("Python\nprofessional experience required", "U"),
+        ("No\nPython required", "U"),
+    ]
+    jobs = []
+    for i, (source, expected) in enumerate(examples):
+        start = source.index("Python")
+        clause = _clause(f"boundary-{i}", "Python", clause_type="qualification", source_spans=[{"source_field": "description", "start": start, "end": start+6, "text": "Python"}])
+        jobs.append(_job(f"boundary-{i}", "Analyst internship", [clause], description_cleaned=source))
+    admitted, _ = _run(_profile(), jobs)
+    for row in admitted:
+        i = int(row["job_url"].split("-")[-1])
+        assert row["coverage"]["states"][0]["state"] == examples[i][1], row["coverage"]["states"]
+
+
+def test_bounded_preferred_fields_preserve_real_lists_without_other_required_scope():
+    word = "Currently enrolled university student"
+    examples = [(", ideally in engineering, economics or business administration", "S"),
+                (", idealerweise in Gestaltung, Grafik- oder Kommunikationsdesign", "S"),
+                (", ideally in engineering, graduating after summer", "U"),
+                (", ideally in engineering, valid work permit", "U"),
+                (", ideally in engineering enrolled through summer", "U")]
+    jobs = [_job(f"field-{i}", "Analyst internship", [_clause(f"field-{i}", word, clause_type="education", source_spans=[{"source_field": "description", "start": 0, "end": len(word), "text": word}])], description_cleaned=word+suffix) for i,(suffix,_) in enumerate(examples)]
+    admitted, _ = _run(_profile(), jobs)
+    for row in admitted:
+        i = int(row["job_url"].split("-")[-1])
+        assert row["coverage"]["states"][0]["state"] == examples[i][1]

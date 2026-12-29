@@ -254,7 +254,7 @@ def _shortlist_assessment_policy(config: Mapping[str, Any]) -> tuple[dict[str, A
     else:
         policy_fingerprint = compile_semantic_policy(settings)["policy_fingerprint"]
     return {
-        "assessment_version": "per_evidence_v17",
+        "assessment_version": "per_evidence_v18",
         "strategy": resolve_retrieval_strategy(settings),
         "top_k": 3,
         "experience_evidence_mode": resolve_experience_evidence_mode(settings),
@@ -777,7 +777,10 @@ def _execute_requirement_aware_shortlist_stage(
         )
         extra_scope = re.compile(
             r"\b(?:and|und|but|aber|with|mit|for|fuer|für|must|muss|müssen|minimum|mindestens|"
-            r"semester\w*|remaining|noch|required|erforderlich|verpflichtend|full[- ]time|vollzeit)\b",
+            r"semester\w*|remaining|noch|required|erforderlich|verpflichtend|full[- ]time|vollzeit|"
+            r"enrol\w*|immatrikuliert|eingeschrieben|remain\w*|bleiben|through|until|bis|during|next|n\u00e4chst\w*|"
+            r"available|availability|verf\u00fcgbar|weiterhin|w\u00e4hrend|graduat\w*|matriculat\w*|"
+            r"abschluss|studienabschluss|before|after|expected|permit|visa|status|ongoing)\b",
         )
         if preference:
             return not bool(extra_scope.search(preference[1]))
@@ -785,7 +788,12 @@ def _execute_requirement_aware_shortlist_stage(
         # additional mandatory, temporal, or professional scope may follow.
         preferred_fields = re.fullmatch(r",\s*(?:idealerweise|ideally)\s+in\s+([^;.!?()\d]+)", suffix)
         if preferred_fields:
-            return not bool(extra_scope.search(preferred_fields[1]))
+            fields = re.split(r"\s*,\s*|\s+(?:or|oder)\s+", preferred_fields[1])
+            return not bool(extra_scope.search(preferred_fields[1])) and all(
+                re.fullmatch(r"[^\W\d_]+(?:[ /-][^\W\d_]+){0,7}",
+                             field.strip().removesuffix("-") if index + 1 < len(fields) else field.strip())
+                for index, field in enumerate(fields)
+            )
         optional_conjunct = re.fullmatch(
             r",\s*and ([^,;.!?()\d]{1,80}) is (?:an advantage|preferred|optional)", suffix,
         )
