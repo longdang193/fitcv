@@ -108,6 +108,20 @@ def test_same_provider_copy_preserves_uncertain_or_material_variants(modificatio
     _check_preserved(rows)
 
 
+def test_same_provider_copy_normalizes_layout_whitespace_around_bullets():
+    rows = _pair()
+    rows[1]["description"] = rows[1]["description"].replace("Dich: • Gesundheit", "Dich:\n•Gesundheit")
+    assert len(deduplicate_records(rows)[0]) == 1
+    assert len(normalize_batch_with_exclusions(rows)[0]) == 1
+
+
+def test_same_provider_copy_preserves_material_word_boundaries():
+    rows = _pair()
+    rows[0]["description"] += " No SQL experience required."
+    rows[1]["description"] += " NoSQL experience required."
+    _check_preserved(rows)
+
+
 def test_three_identical_body_rows_never_force_unverified_pair():
     rows = _pair()
     other = deepcopy(rows[1])

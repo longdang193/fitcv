@@ -285,10 +285,14 @@ def _official_employer_target(job: Mapping[str, Any]) -> str | None:
 
 
 def _site_copy_body(job: Mapping[str, Any]) -> str:
-    # Exact ordered text after only case/whitespace and colon-before-bullet
-    # formatting normalization. Never fuzzy token overlap or semantic similarity.
-    body = _SPACE.sub("", _BULLET_HEADING_COLON.sub("", _key(job.get("description"))))
-    return hashlib.sha256(body.encode("utf-8")).hexdigest() if len(body) >= 300 else ""
+    # Preserve word boundaries: stripping all whitespace equates distinct
+    # requirements such as "No SQL" and "NoSQL". Normalize only layout
+    # whitespace and the decorative colon/spacing around explicit bullets.
+    body = _BULLET_HEADING_COLON.sub("", _key(job.get("description")))
+    body = re.sub(r"\s*([\u2022\u2023\u25cf\u25e6\u2043])\s*", r" \1 ", body).strip()
+    if len(_SPACE.sub("", body)) < 300:
+        return ""
+    return hashlib.sha256(body.encode("utf-8")).hexdigest()
 
 
 def _shared_workplace_quote(left: Mapping[str, Any], right: Mapping[str, Any]) -> str | None:
