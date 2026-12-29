@@ -199,6 +199,19 @@ def test_cross_provider_ag_copy_accepts_source_html_recovered_boundaries():
         assert len(kept) == len(excluded) == 1
 
 
+@pytest.mark.parametrize("plain,html_text", [
+    ("NoSQL experience required.", "No SQL experience required."),
+    ("No SQL experience required.", "NoSQL experience required."),
+])
+def test_cross_provider_ag_copy_does_not_treat_inline_html_word_boundaries_as_layout(plain, html_text):
+    rows = _cross_provider_ag_pair()
+    body = rows[0]["description"]
+    rows[0]["description"] = body + plain
+    rows[0]["descriptionHtml"] = f"<p>{body}{html_text}</p>"
+    rows[1]["description"] = body + html_text
+    _check_preserved(rows)
+
+
 def test_cross_provider_ag_copy_rejects_unverified_layout_and_html_that_changes_body():
     rows = _cross_provider_ag_pair()
     body = rows[0]["description"]

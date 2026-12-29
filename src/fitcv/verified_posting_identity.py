@@ -179,8 +179,23 @@ def _exact_copy_body(job: Mapping[str, Any]) -> str:
     # This validated layout repairs joined headings/list items, without
     # treating every whitespace omission ("No SQL" versus "NoSQL") as equal.
     plain = _key(job.get("description"))
-    layout = _key(job.get("_enrichment_source_description"))
-    body = layout if layout and _SPACE.sub("", layout) == _SPACE.sub("", plain) else plain
+    layout = job.get("_enrichment_source_description")
+    body = plain
+    if isinstance(layout, str):
+        blocks = [block for line in layout.splitlines() if (block := _key(line))]
+        # Each block's text, including internal word boundaries, must match.
+        # The sole permitted difference is a missing space between two
+        # recovered blocks. An inline HTML space is not layout evidence.
+        offset = 0
+        for block in blocks:
+            if offset and plain[offset:offset + 1] == " ":
+                offset += 1
+            if not plain.startswith(block, offset):
+                break
+            offset += len(block)
+        else:
+            if blocks and offset == len(plain):
+                body = " ".join(blocks)
     return hashlib.sha256(body.encode("utf-8")).hexdigest() if len(_SPACE.sub("", body)) >= 300 else ""
 
 
