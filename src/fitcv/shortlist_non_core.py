@@ -9,6 +9,7 @@ from typing import Any
 
 from fitcv.contracts import job_language_requirements
 from fitcv.fit_factors import _verified_expected_language_level
+from fitcv.source_clause_context import optional_source_heading, source_clause_context, strip_source_bullet
 from fitcv.language_requirements import (
     attested_cefr_range_levels,
     canonical_language_name,
@@ -54,29 +55,19 @@ def exact_description_quotes(
 # adjacent required skill, or an alternative. Inspect the containing clause,
 # not the whole job description or an arbitrary window of characters.
 _CLAUSE_BOUNDARY = re.compile(r"[.!?;](?:\s+|$)|\n")
-_BULLET = re.compile(r"^\s*(?:[-*\u2022\u25aa\u25cf]|\d+[.)])\s*")
 _SCOPE_HEADING = re.compile(r"(?:required(?: qualifications| requirements| skills)?|requirements|qualifications|mandatory|anforderungen|qualifikationen|dein profil|ihr profil|your profile|language(?: skills| requirements)?|sprachkenntnisse|sprachkompetenz|sprachanforderungen)\s*:", re.I)
-_OPTIONAL_HEADING = re.compile(r"(?:preferred(?: qualifications| requirements| skills)?|optional|desirable|nice to have|w\u00fcnschenswert|idealerweise|von vorteil)\s*:?", re.I)
 
 
 def _quote_context_matches(quote: str, source: str, language: str, modality: str) -> bool:
     start = source.index(quote)  # unique exact quote checked by caller
     end = start + len(quote)
-    before = _CLAUSE_BOUNDARY.split(source[:start])[-1]
-    after = "" if quote.rstrip().endswith((".", ";", "!", "?")) else _CLAUSE_BOUNDARY.split(source[end:], maxsplit=1)[0]
-    before = _BULLET.sub("", before).strip().strip("*").strip()
+    context = source_clause_context(source, start, end)
+    before = strip_source_bullet(_CLAUSE_BOUNDARY.split(context.prefix)[-1]).strip("*").strip()
+    after = "" if quote.rstrip().endswith((".", ";", "!", "?")) else _CLAUSE_BOUNDARY.split(context.suffix, maxsplit=1)[0]
     after = after.strip().rstrip(".!?;").strip()
-    # A preceding section's modality also covers its subsequent bullets.
-    if modality == "required":
-        previous_lines = source[:source.rfind("\n", 0, start) + 1].splitlines()
-        for previous in reversed(previous_lines):
-            previous = previous.strip()
-            if not previous or _BULLET.match(previous):
-                continue
-            if _OPTIONAL_HEADING.fullmatch(previous):
-                return False
-            break
-    if _SCOPE_HEADING.fullmatch(before) or (modality == "preferred" and _OPTIONAL_HEADING.fullmatch(before)):
+    if context.unsafe_wrapped_scope(required=modality == "required", terminated=(quote.rstrip() + context.suffix).rstrip().endswith((".", ";", "!", "?"))):
+        return False
+    if _SCOPE_HEADING.fullmatch(before) or (modality == "preferred" and optional_source_heading(before)):
         before = ""
     # Positive AND-enumeration: a complete language member can be separate
     # from an earlier skill. Do not cross a negation, optional marker, or OR,
@@ -86,12 +77,6 @@ def _quote_context_matches(quote: str, source: str, language: str, modality: str
             and not re.search(r"\b(?:or|oder)\b", before, re.I)
             and language_only_requirement_wording(quote, language, allow_coordinated=True)):
         before = ""
-    # A wrapped qualifier immediately adjoining the quote is still in
-    # scope, even when a scraper inserted a newline within the clause.
-    if not after and not quote.rstrip().endswith((".", ";", "!", "?")):
-        continuation = source[end:].lstrip(" \t\r\n")
-        if re.match(r"(?:and|und|or|oder|certificate|zertifikat|proof|nachweis|with|without|minimum|mindestens|not required|nicht erforderlich)\b", continuation, re.I):
-            return False
     if not before and not after:
         # In a complete OR group the same full language quote may attest
         # multiple members; its already-frozen factor remains authoritative.

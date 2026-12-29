@@ -264,3 +264,16 @@ def test_positive_and_enumeration_is_independent_but_not_negated_or_wrapped():
         job.update(description_cleaned=source, mandatory_clauses=[_clause("German B2", source)])
         _attach_factor(job)
         assert "ranking_only_language" not in _coverage(job)
+
+
+def test_soft_wrapped_left_negation_and_bare_optional_section_do_not_delegate():
+    for source in ("No\nGerman B2 required.", "Preferred skills:\nSQL\nGerman B2.", "Optional qualifications:\n- SQL.\n- German B2."):
+        job = _job()
+        job.update(description_cleaned=source, mandatory_clauses=[_clause("German B2", source)])
+        _attach_factor(job)
+        assert "ranking_only_language" not in _coverage(job)
+    source = "Preferred skills:\nSQL\nRequired skills:\nGerman B2."
+    job = _job()
+    job.update(description_cleaned=source, mandatory_clauses=[_clause("German B2", source)])
+    _attach_factor(job)
+    assert _coverage(job)["ranking_only_language"]
