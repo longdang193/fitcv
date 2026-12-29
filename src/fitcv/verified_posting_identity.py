@@ -8,6 +8,7 @@ in the intake ledger. Distinct known requisitions and locations stay separate.
 from __future__ import annotations
 
 import hashlib
+import math
 import re
 import unicodedata
 from collections import defaultdict
@@ -25,6 +26,13 @@ _LOCALE_REQ = re.compile(r"^/(?:[a-z]{2}|global)/[a-z]{2}/jobs?/([0-9]+)(?:/[^/]
 _POSTING_PATH = re.compile(r"/(?:jobs?|viewjob|detailed-view|job-detail|job-opening|vacanc(?:y|ies)|positions?)/[^/]+", re.I)
 _REQ_QUERY_KEYS = {"jk", "jobid", "job_id", "reqid", "req_id", "requisitionid", "positionid", "gh_jid"}
 _TRACKING_QUERY_KEYS = {"ref", "trk", "trackingid", "gh_src"}
+_BULLET_HEADING_COLON = re.compile(r":(?=\s*[\u2022\u2023\u25cf\u25e6\u2043])")
+# Do not match generic company office descriptions or arbitrary city mentions.
+_TEAM_SITE = re.compile(
+    r"\b(?:teil\s+unseres\s+teams\s+an\s+unserem(?:\s+\w+){0,3}\s+standort\s+in|"
+    r"join\s+our\s+team\s+at\s+our(?:\s+\w+){0,3}\s+(?:office|site|location)\s+in)\s+",
+    re.I,
+)
 _CAREER_HOST_PREFIXES = {"jobs", "career", "careers", "karriere"}
 _CITY_ALIASES = {"munich": "münchen", "cologne": "köln", "nuremberg": "nürnberg", "frankfurt am main": "frankfurt"}
 _COUNTRY_ALIASES = {"deutschland": "de", "germany": "de", "de": "de", "austria": "at", "österreich": "at", "at": "at", "switzerland": "ch", "schweiz": "ch", "ch": "ch", "united states": "us", "usa": "us", "us": "us", "united kingdom": "gb", "uk": "gb", "gb": "gb", "canada": "ca", "france": "fr", "italy": "it", "italia": "it", "nederland": "nl", "netherlands": "nl", "poland": "pl", "spain": "es"}
@@ -167,14 +175,56 @@ def _attributed_employer(job: dict[str, Any], donors: list[dict[str, Any]]) -> N
 
 
 def _exact_copy_body(job: Mapping[str, Any]) -> str:
-    # Do not erase punctuation or meaningful variants. Only layout whitespace
-    # and case are disregarded, and boilerplate-only snippets cannot qualify.
-    body = _SPACE.sub("", _key(job.get("description")))
-    return hashlib.sha256(body.encode("utf-8")).hexdigest() if len(body) >= 300 else ""
+    # Normalization can recover block boundaries from matching source HTML.
+    # This validated layout repairs joined headings/list items, without
+    # treating every whitespace omission ("No SQL" versus "NoSQL") as equal.
+    plain = _key(job.get("description"))
+    layout = job.get("_enrichment_source_description")
+    body = plain
+    if isinstance(layout, str):
+        blocks = [block for line in layout.splitlines() if (block := _key(line))]
+        # Each block's text, including internal word boundaries, must match.
+        # The sole permitted difference is a missing space between two
+        # recovered blocks. An inline HTML space is not layout evidence.
+        offset = 0
+        for block in blocks:
+            if offset and plain[offset:offset + 1] == " ":
+                offset += 1
+            if not plain.startswith(block, offset):
+                break
+            offset += len(block)
+        else:
+            if blocks and offset == len(plain):
+                body = " ".join(blocks)
+    return hashlib.sha256(body.encode("utf-8")).hexdigest() if len(_SPACE.sub("", body)) >= 300 else ""
+
+
+def _compatible_material_metadata(left: Mapping[str, Any], right: Mapping[str, Any]) -> bool:
+    # Probable copies lack a shared requisition ID. Explicit differences in
+    # employment or remuneration must therefore keep them separate. Missing
+    # optional metadata is not, by itself, a conflicting observation.
+    for fields in (
+        ("contract_type", "contractType"),
+        ("experience_level", "experienceLevel"),
+        ("employment_type", "employmentType"),
+        ("job_type", "jobType"),
+        ("salary",),
+    ):
+        a = {_key(left.get(field)) for field in fields} - {""}
+        b = {_key(right.get(field)) for field in fields} - {""}
+        if a and b and len(a | b) > 1:
+            return False
+    return True
 
 
 def _company_legal_name(job: Mapping[str, Any]) -> str:
-    return re.sub(r"\s+gmbh$", "", _key(job.get("company_name")))
+    return re.sub(r"\s+(?:gmbh|ag)$", "", _key(job.get("company_name")))
+
+
+def _same_legal_company(left: Mapping[str, Any], right: Mapping[str, Any]) -> bool:
+    a, b = _key(left.get("company_name")), _key(right.get("company_name"))
+    shared = _company_legal_name(left)
+    return bool(shared and shared == _company_legal_name(right) and (a == b or a == shared or b == shared))
 
 
 def _exact_copy_locality(left: Mapping[str, Any], right: Mapping[str, Any]) -> bool:
@@ -197,9 +247,11 @@ def _exact_copy_pair(left: Mapping[str, Any], right: Mapping[str, Any]) -> str |
     # different requisitions into one just because their descriptions match.
     if {_key(left.get("source_provider")), _key(right.get("source_provider"))} != {"linkedin", "indeed"}:
         return None
-    if not _company_legal_name(left) or _company_legal_name(left) != _company_legal_name(right):
+    if not _same_legal_company(left, right):
         return None
     if not _exact_copy_locality(left, right) or not _compatible_mode(left, right):
+        return None
+    if not _compatible_material_metadata(left, right):
         return None
     a, b = _direct_posting_target(left), _direct_posting_target(right)
     if bool(a) == bool(b):
@@ -208,6 +260,142 @@ def _exact_copy_pair(left: Mapping[str, Any], right: Mapping[str, Any]) -> str |
     if _text(missing.get("apply_url")) and posting_target(missing.get("apply_url")) != posting_target(missing.get("job_url")):
         return None
     return a or b
+
+
+def _source_record(job: Mapping[str, Any]) -> Mapping[str, Any]:
+    value = job.get("sourceRecord") or job.get("source_record")
+    return value if isinstance(value, Mapping) else {}
+
+
+def _source_geo(job: Mapping[str, Any]) -> tuple[float, float, str] | None:
+    # Provider-supplied coordinates are corroboration only, never inferred.
+    row = _source_record(job)
+    if not _text(row.get("id")) or _text(row.get("id")) != _text(job.get("source_job_id")):
+        return None
+    place = row.get("location")
+    if not isinstance(place, Mapping):
+        return None
+    city, country = _locality(job)
+    if _CITY_ALIASES.get(_key(place.get("city")), _key(place.get("city"))) != city:
+        return None
+    raw_country = _key(place.get("country_code"))
+    if not country or _COUNTRY_ALIASES.get(raw_country, raw_country) != country:
+        return None
+    state = _key(place.get("state_code"))
+    if not state:
+        return None
+    try:
+        lat = float(place["latitude"])
+        lon = float(place["longitude"])
+    except (KeyError, TypeError, ValueError):
+        return None
+    if not (-90 <= lat <= 90 and -180 <= lon <= 180):
+        return None
+    return lat, lon, state
+
+
+def _nearby_source_locations(left: Mapping[str, Any], right: Mapping[str, Any]) -> bool:
+    a, b = _source_geo(left), _source_geo(right)
+    if a is None or b is None or a[2] != b[2]:
+        return False
+    lat1, lon1, lat2, lon2 = map(math.radians, (a[0], a[1], b[0], b[1]))
+    distance = 2 * 6371 * math.asin(min(1.0, math.sqrt(
+        math.sin((lat2 - lat1) / 2) ** 2
+        + math.cos(lat1) * math.cos(lat2) * math.sin((lon2 - lon1) / 2) ** 2
+    )))
+    return distance <= 15
+
+
+def _official_employer_target(job: Mapping[str, Any]) -> str | None:
+    target = _direct_posting_target(job)
+    url = _url(job.get("apply_url"))
+    # Corroborate career host against the provider's recorded employer domain.
+    raw = job.get("companyWebsite") or job.get("company_website")
+    company = _source_record(job).get("company")
+    if not raw and isinstance(company, Mapping):
+        raw = company.get("website_domain")
+    if not raw:
+        return None
+    website = _url(raw if "://" in str(raw) else "https://" + str(raw))
+    if target and url and website and _domain_is(url.hostname.casefold(), website.hostname.casefold()):
+        return target
+    return None
+
+
+def _site_copy_body(job: Mapping[str, Any]) -> str:
+    # Preserve word boundaries: stripping all whitespace equates distinct
+    # requirements such as "No SQL" and "NoSQL". Normalize only layout
+    # whitespace and the decorative colon/spacing around explicit bullets.
+    body = _BULLET_HEADING_COLON.sub("", _key(job.get("description")))
+    body = re.sub(r"\s*([\u2022\u2023\u25cf\u25e6\u2043])\s*", r" \1 ", body).strip()
+    if len(_SPACE.sub("", body)) < 300:
+        return ""
+    return hashlib.sha256(body.encode("utf-8")).hexdigest()
+
+
+def _shared_workplace_quote(left: Mapping[str, Any], right: Mapping[str, Any]) -> str | None:
+    cities = {_locality(left)[0], _locality(right)[0]}
+    if len(cities) != 2 or not all(cities):
+        return None
+    found: list[str] = []
+    for job in (left, right):
+        body = _text(job.get("description"))
+        anchors = list(_TEAM_SITE.finditer(body))
+        if len(anchors) != 1:
+            return None
+        match = anchors[0]
+        city = next((name for name in sorted(cities) if re.match(re.escape(name) + r"(?![\w-])", body[match.end():], re.I)), None)
+        if city is None:
+            return None
+        other = next(iter(cities - {city}))
+        other_names = {other} | {name for name, canonical in _CITY_ALIASES.items() if canonical == other}
+        # Preserve alternatives and multi-office listings. In this pattern the
+        # other city and its known aliases must be absent, even as a non-site mention.
+        if any(re.search(r"(?<![\w-])" + re.escape(name) + r"(?![\w-])", body, re.I) for name in other_names):
+            return None
+        suffix = body[match.end() + len(city):]
+        # A second location can follow conjunctions and common German
+        # alternative markers ("bzw.", "wahlweise"), not just "oder".
+        # Leave ordinary prose such as "und gestalte die Zukunft" intact.
+        if re.match(
+            r"\s*(?:[/,&;(]|(?:[-–—]\s*)?(?:oder|or|and|bzw|beziehungsweise|"
+            r"sowie|alternativ|wahlweise|alternatively|also)\b|"
+            r"as\s+well\s+as\b|und\s+(?:in|bei|am|auch|alternativ|wahlweise)\b)",
+            suffix,
+            re.I,
+        ) or re.match(r"\s+und\s+[A-ZÄÖÜ]", suffix):
+            return None
+        found.append(body[match.start():match.end() + len(city)])
+    return found[0] if _key(found[0]) == _key(found[1]) else None
+
+
+def _site_copy_pair(left: Mapping[str, Any], right: Mapping[str, Any]) -> tuple[str, str] | None:
+    # Same aggregator, one direct brand-backed requisition and one board
+    # mirror. Source coordinates establish the regional label discrepancy,
+    # and identical role-specific workplace wording establishes the actual site.
+    if {_key(left.get("source_provider")), _key(right.get("source_provider"))} != {"workingstudentjobs"}:
+        return None
+    if not _same_legal_company(left, right):
+        return None
+    a_city, a_country = _locality(left)
+    b_city, b_country = _locality(right)
+    if not a_country or a_country != b_country or not a_city or not b_city or a_city == b_city:
+        return None
+    if not _compatible_mode(left, right) or not _nearby_source_locations(left, right):
+        return None
+    if any(_key(left.get(field)) != _key(right.get(field)) for field in ("contract_type", "experience_level")):
+        return None
+    if not _compatible_material_metadata(left, right):
+        return None
+    a, b = _official_employer_target(left), _official_employer_target(right)
+    if bool(a) == bool(b):
+        return None
+    mirror = right if a else left
+    mirror_target = posting_target(mirror.get("apply_url"))
+    if not mirror_target or not mirror_target.startswith(("linkedin:job:", "indeed:job:")):
+        return None
+    quote = _shared_workplace_quote(left, right)
+    return (a or b, quote) if quote else None
 
 
 def consolidate_verified_postings(
@@ -270,6 +458,7 @@ def consolidate_verified_postings(
         if all(key):
             exact_buckets[key].append(gi)
     probable_groups: dict[int, str] = {}
+    site_groups: dict[int, tuple[str, str]] = {}
     absorbed: set[int] = set()
     for group_ids in exact_buckets.values():
         if len(group_ids) != 2:
@@ -280,6 +469,26 @@ def consolidate_verified_postings(
             continue
         groups[a].extend(groups[b])
         probable_groups[a] = target
+        absorbed.add(b)
+
+    site_buckets: dict[tuple[str, str, str], list[int]] = defaultdict(list)
+    for gi, group in enumerate(groups):
+        if gi in absorbed or len(group) != 1:
+            continue
+        job = group[0][1]
+        key = (_company_legal_name(job), _key(job.get("title") or job.get("job_title")), _site_copy_body(job))
+        if all(key):
+            site_buckets[key].append(gi)
+    for group_ids in site_buckets.values():
+        if len(group_ids) != 2:
+            continue
+        a, b = group_ids
+        corroboration = _site_copy_pair(groups[a][0][1], groups[b][0][1])
+        if corroboration is None:
+            continue
+        groups[a].extend(groups[b])
+        probable_groups[a] = corroboration[0]
+        site_groups[a] = corroboration
         absorbed.add(b)
 
     kept: list[tuple[int, dict[str, Any]]] = []
@@ -296,7 +505,7 @@ def consolidate_verified_postings(
             lower_bound, donor = max(observed, key=lambda pair: pair[0])
             if lower_bound > (rep.get("applications_count_lower_bound") or -1):
                 rep["applications_count_lower_bound"] = lower_bound
-                rep["applications_count_bound_source_url"] = donor.get("job_url")
+                rep["applications_count_bound_source_url"] = donor.get("applications_count_bound_source_url") or donor.get("job_url")
         # A verified common target/body/locality and mutually compatible names
         # prove the same employer even if the dated representative lacks it.
         if len(group) > 1 and not _text(rep.get("company_name")):
@@ -308,6 +517,8 @@ def consolidate_verified_postings(
                     "matching_target": target_matches[group_index],
                     "donor_job_url": donor.get("job_url"),
                 }
+        if group_index in site_groups:
+            rep["dedupe_workplace_source_quote"] = site_groups[group_index][1]
         kept.append((rep_index, rep))
         for index, duplicate in group:
             if index != rep_index:
@@ -315,7 +526,11 @@ def consolidate_verified_postings(
                     **duplicate,
                     "input_index": index,
                     "dedupe_reason": "near_duplicate_job_posting",
-                    "dedupe_match_kind": "corroborated_cross_provider_exact_copy" if probable else "verified_cross_provider_target",
+                    "dedupe_match_kind": (
+                        "corroborated_same_provider_workplace_copy" if group_index in site_groups else
+                        "corroborated_cross_provider_exact_copy" if probable else "verified_cross_provider_target"
+                    ),
+                    **({"dedupe_workplace_source_quote": site_groups[group_index][1]} if group_index in site_groups else {}),
                     "dedupe_matching_target": probable_groups[group_index] if probable else target_matches[group_index],
                     "duplicate_of_job_url": rep.get("job_url"),
                     "duplicate_of_run_job_id": rep.get("run_job_id"),

@@ -102,6 +102,9 @@ def test_slash_acronyms_remain_intact_and_explicit_alternatives_stay_nonmandator
 
 def test_prompt_and_saved_clause_offsets_use_source_layout_without_dedupe_drift():
     raw = job_with("Your responsibilities\r\n- Build reports\r\n\r\nMandatory qualifications\r\nClass B driving licence required")
+    # The same direct application target establishes that these layout variants
+    # are copies, rather than distinct requisitions with matching prose.
+    raw["apply_url"] = "https://careers.example.test/jobs/same-posting"
     flat = {**raw, "description": " ".join(raw["description"].split())}
     normalized = normalize_job(raw)
     assert normalized["description"] == flat["description"]

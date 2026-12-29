@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import os
 import subprocess
 import sys
 from pathlib import Path
@@ -15,12 +16,19 @@ def _long_description(prefix: str = "job") -> str:
     return " ".join(f"{prefix}{index}" for index in range(50))
 
 
-def test_direct_script_entrypoint_can_load_sibling_helper() -> None:
+@pytest.mark.parametrize("entrypoint", [
+    ["scripts/fetch_jobs.py"],
+    ["-m", "scripts.fetch_jobs"],
+])
+def test_direct_script_entrypoint_can_load_sibling_helper(entrypoint: list[str]) -> None:
+    # Test the actual CLI without inheriting pytest's source import path.
+    env = {key: value for key, value in os.environ.items() if key != "PYTHONPATH"}
     result = subprocess.run(
-        [sys.executable, "scripts/fetch_jobs.py", "--help"],
+        [sys.executable, *entrypoint, "--help"],
         check=False,
         capture_output=True,
         text=True,
+        env=env,
     )
 
     assert result.returncode == 0
@@ -417,7 +425,7 @@ def test_apify_client_deadline_aborts_running_run(monkeypatch: pytest.MonkeyPatc
     assert any(method == "PUT" and "/abort" in url for method, url in calls)
 
 
-def test_fuzzy_dedupe_requires_strictly_more_than_ninety_percent_and_same_bucket() -> None:
+def test_fuzzy_overlap_alone_does_not_remove_uncertain_postings() -> None:
     base = _long_description("same")
     same_at_threshold = {**fetcher.linkedin_to_fitcv_record({"id": "a", "jobUrl": "https://a", "title": "Intern", "companyName": "ACME", "location": "Berlin", "description": base}, None)}
     other = {**same_at_threshold, "sourceJobId": "b", "jobUrl": "https://b", "description": base + " extra"}
@@ -425,16 +433,15 @@ def test_fuzzy_dedupe_requires_strictly_more_than_ninety_percent_and_same_bucket
 
     kept, excluded = fetcher.deduplicate_records([different_location, other, same_at_threshold])
 
-    assert len(kept) == 2
-    assert len(excluded) == 1
-    assert excluded[0]["duplicateOf"] == fetcher.record_identity(same_at_threshold)
+    assert len(kept) == 3
+    assert excluded == []
 
 
-def test_fuzzy_dedupe_retains_linkedin_over_workingstudentjobs() -> None:
+def test_verified_dedupe_prefers_explicit_application_when_equal_date() -> None:
     linkedin = fetcher.linkedin_to_fitcv_record(
         {
             "id": "linkedin-job",
-            "jobUrl": "https://linkedin.example/job/linkedin-job",
+            "jobUrl": "https://linkedin.com/jobs/view/intern-12345",
             "title": "Intern",
             "companyName": "ACME",
             "location": "Berlin",
@@ -447,20 +454,21 @@ def test_fuzzy_dedupe_retains_linkedin_over_workingstudentjobs() -> None:
         "source": "workingstudentjobs",
         "sourceJobId": "workingstudentjobs-job",
         "jobUrl": "https://workingstudentjobs.example/job/workingstudentjobs-job",
+        "applyUrl": "https://de.linkedin.com/jobs/view/12345",
     }
 
     kept, excluded = fetcher.deduplicate_records([workingstudentjobs, linkedin])
 
-    assert [record["source"] for record in kept] == ["linkedin"]
+    assert [record["source"] for record in kept] == ["workingstudentjobs"]
     assert len(excluded) == 1
-    assert excluded[0]["duplicateOf"] == fetcher.record_identity(linkedin)
+    assert excluded[0]["duplicateOf"] == fetcher.record_identity(workingstudentjobs)
 
 
-def test_fuzzy_dedupe_retains_linkedin_even_when_other_source_is_newer() -> None:
+def test_verified_dedupe_prefers_dated_newer_representative() -> None:
     linkedin = fetcher.linkedin_to_fitcv_record(
         {
             "id": "linkedin-job",
-            "jobUrl": "https://linkedin.example/job/linkedin-job",
+            "jobUrl": "https://linkedin.com/jobs/view/intern-12345",
             "title": "Intern",
             "companyName": "ACME",
             "location": "Berlin",
@@ -475,19 +483,20 @@ def test_fuzzy_dedupe_retains_linkedin_even_when_other_source_is_newer() -> None
         "sourceJobId": "workingstudentjobs-job",
         "publishedAt": "2026-11-04",
         "jobUrl": "https://workingstudentjobs.example/job/workingstudentjobs-job",
+        "applyUrl": "https://de.linkedin.com/jobs/view/12345",
     }
 
     kept, excluded = fetcher.deduplicate_records([workingstudentjobs, linkedin])
 
-    assert [record["source"] for record in kept] == ["linkedin"]
+    assert [record["source"] for record in kept] == ["workingstudentjobs"]
     assert len(excluded) == 1
 
 
-def test_fuzzy_dedupe_normalizes_country_aliases_in_location_bucket() -> None:
+def test_verified_dedupe_normalizes_country_aliases() -> None:
     linkedin = fetcher.linkedin_to_fitcv_record(
         {
             "id": "linkedin-job",
-            "jobUrl": "https://linkedin.example/job/linkedin-job",
+            "jobUrl": "https://linkedin.com/jobs/view/intern-12345",
             "title": "Intern",
             "companyName": "ACME",
             "location": "Berlin, Berlin, Germany",
@@ -501,24 +510,25 @@ def test_fuzzy_dedupe_normalizes_country_aliases_in_location_bucket() -> None:
         "sourceJobId": "workingstudentjobs-job",
         "location": "Berlin, Berlin, DE",
         "jobUrl": "https://workingstudentjobs.example/job/workingstudentjobs-job",
+        "applyUrl": "https://de.linkedin.com/jobs/view/12345",
     }
 
     kept, excluded = fetcher.deduplicate_records([workingstudentjobs, linkedin])
 
-    assert [record["source"] for record in kept] == ["linkedin"]
+    assert [record["source"] for record in kept] == ["workingstudentjobs"]
     assert len(excluded) == 1
-    assert excluded[0]["duplicateOf"] == fetcher.record_identity(linkedin)
+    assert excluded[0]["duplicateOf"] == fetcher.record_identity(workingstudentjobs)
 
 
-def test_fuzzy_dedupe_normalizes_company_suffix_and_city_aliases() -> None:
+def test_corroborated_copy_normalizes_company_suffix_and_city_aliases() -> None:
     linkedin = fetcher.linkedin_to_fitcv_record(
         {
             "id": "linkedin-job",
-            "jobUrl": "https://linkedin.example/job/linkedin-job",
+            "jobUrl": "https://linkedin.com/jobs/view/intern-12345",
             "title": "Intern",
             "companyName": "Solactive",
             "location": "Frankfurt, Hessen, Germany",
-            "description": _long_description("same"),
+            "description": _long_description("sameword"),
         },
         None,
     )
@@ -528,17 +538,18 @@ def test_fuzzy_dedupe_normalizes_company_suffix_and_city_aliases() -> None:
         "sourceJobId": "indeed-job",
         "companyName": "Solactive AG",
         "location": "Frankfurt am Main, Deutschland",
-        "jobUrl": "https://indeed.example/job/indeed-job",
+        "jobUrl": "https://de.indeed.com/viewjob?jk=example",
+        "applyUrl": "https://careers.solactive.com/jobs/12345",
     }
 
     kept, excluded = fetcher.deduplicate_records([indeed, linkedin])
 
-    assert [record["source"] for record in kept] == ["linkedin"]
+    assert [record["source"] for record in kept] == ["indeed"]
     assert len(excluded) == 1
-    assert excluded[0]["duplicateOf"] == fetcher.record_identity(linkedin)
+    assert excluded[0]["duplicateOf"] == fetcher.record_identity(indeed)
 
 
-def test_fuzzy_dedupe_collapses_exact_jd_with_company_aliases() -> None:
+def test_exact_copy_without_verified_company_alias_does_not_collapse() -> None:
     first = fetcher.linkedin_to_fitcv_record(
         {
             "id": "first-job",
@@ -559,9 +570,8 @@ def test_fuzzy_dedupe_collapses_exact_jd_with_company_aliases() -> None:
 
     kept, excluded = fetcher.deduplicate_records([second, first])
 
-    assert len(kept) == 1
-    assert len(excluded) == 1
-    assert excluded[0]["similarity"] == 1.0
+    assert len(kept) == 2
+    assert excluded == []
 
 
 def test_fuzzy_dedupe_keeps_different_company_jds_below_alias_similarity() -> None:
