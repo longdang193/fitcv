@@ -353,3 +353,18 @@ def test_shared_language_only_clause_delegates_both_frozen_factors_but_not_parti
     job["language_requirements"].pop()
     _attach_factor(job)
     assert next(row for row in _coverage(job)["states"] if row["occurrence_id"] == "lang-1")["category"] == "required"
+
+
+@pytest.mark.parametrize(("quote", "wording", "languages"), [
+    ("Fluent German and English", "Fluent German", ["German"]),
+    ("Fluent German and English and Spanish", "Fluent German and English", ["German", "English"]),
+])
+def test_shared_witness_cannot_delegate_a_truncated_typed_language_clause(quote, wording, languages):
+    job = _attach_factor({
+        "job_url": "https://example.test/jobs/partial-language",
+        "description_cleaned": quote,
+        "mandatory_clauses": [_clause(quote, quote, wording=wording)],
+        "language_requirements": [_language(name, "unspecified", quote) for name in languages],
+    })
+    state = next(row for row in _coverage(job)["states"] if row["occurrence_id"] == "lang-1")
+    assert state["category"] == "required" and state["state"] == "U"

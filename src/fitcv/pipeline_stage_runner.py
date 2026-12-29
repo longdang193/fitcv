@@ -725,7 +725,7 @@ def _execute_requirement_aware_shortlist_stage(
         # Stop at the next section boundary, not a random optional word in a
         # previous bullet. This only inspects local source layout.
         optional_heading = (r"(?:preferred|preferably|desirable|optional|nice[ -]to[ -]have|a plus|"
-                            r"ideally|idealerweise|vorzugsweise|w\u00fcnschenswert(?:e)?|von vorteil|"
+                            r"ideally|idealerweise|vorzugsweise|w\u00fcnschenswert(?:e)?|bevorzugt(?:e|en|er)?|von vorteil|"
                             r"nice[ -]to[ -]haves|wunschprofil|not required|not necessary|nicht erforderlich|keine voraussetzung)"
                             r"(?:\s+(?:qualifications|requirements|skills|experience|kenntnisse|qualifikationen|anforderungen))?\s*:?")
         unsafe_scope = re.compile(
@@ -759,8 +759,11 @@ def _execute_requirement_aware_shortlist_stage(
         next_line = following.split("\n", 1)[0].strip().casefold()
         continuation = re.match(
             r"^(?:[,(;]|\b(?:with|mit|and|und|or|oder|for|fuer|f\u00fcr|"
-            r"at least|minimum|mindestens|noch|not required|not necessary|nicht erforderlich|"
+            r"but|however|aber|jedoch|sowie|bzw|zudem|zus\u00e4tzlich|"
+            r"be|is|are|sein|ist|sind|w\u00e4re|w\u00e4ren|"
+            r"at least|minimum|mindestens|noch|not|nicht|kein\w*|"
             r"optional|preferred|preferably|ideally|idealerweise|vorzugsweise|remaining|"
+            r"von vorteil|w\u00fcnschenswert|"
             r"full[- ]time|part[- ]time|vollzeit|in (?:a|an|one of|einem|einer)|im bereich|an einer)\b)",
             next_line,
         )

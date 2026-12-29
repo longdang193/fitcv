@@ -289,7 +289,10 @@ def project_ranking_language_scope(job: Mapping[str, Any], states: Sequence[dict
                     and clause.get("required") is (category == "required")
                     and clause.get("clause_type") in {"language", "language_requirement", "qualification", "mandatory"}
                     and not clause.get("compound_operator") and not clause.get("child_occurrence_ids")
-                    and not clause.get("compound_child") and quotes):
+                    and not clause.get("compound_child") and quotes
+                    # A shared witness can be delegated only in full. An
+                    # extractor may not silently lose a named peer language.
+                    and _mentioned_languages(wording) == set().union(*(_mentioned_languages(q) for q in quotes))):
                     candidates = [
                         (key, detail) for key, detail in links
                         if key[1] == modality and _same_language_witnesses(key[4], quotes, source)
