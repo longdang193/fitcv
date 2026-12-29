@@ -254,7 +254,7 @@ def _shortlist_assessment_policy(config: Mapping[str, Any]) -> tuple[dict[str, A
     else:
         policy_fingerprint = compile_semantic_policy(settings)["policy_fingerprint"]
     return {
-        "assessment_version": "per_evidence_v20",
+        "assessment_version": "per_evidence_v21",
         "strategy": resolve_retrieval_strategy(settings),
         "top_k": 3,
         "experience_evidence_mode": resolve_experience_evidence_mode(settings),
@@ -661,16 +661,44 @@ def _execute_requirement_aware_shortlist_stage(
         text = re.sub(r" \((?:m/w/d|w/m/d|d/m/w|alle geschlechter)\)$", "", text)
         return bool(enrollment_pattern.fullmatch(text))
 
+    def field_enrollment_options(value: Any) -> tuple[str, ...]:
+        """Only explicit current-study alternatives, never comparable-field guesses."""
+        text = " ".join(str(value or "").casefold().split()).rstrip(".")
+        match = re.fullmatch(r"(?:du bist |sie sind )?in (.+) (?:eingeschrieben|immatrikuliert)", text)
+        if not match:
+            match = re.fullmatch(r"(?:eingeschrieben|immatrikuliert) in (.+)", text)
+        if not match:
+            return ()
+        fields = tuple(part.strip() for part in re.split(r",\s*|\s+oder\s+", match[1]))
+        if len(fields) > 1 and not re.search(r"\boder\b", match[1]):
+            return ()
+        # Each field must be a complete option. Do not lose temporal, degree
+        # level, enrollment-mode, negation, or independent qualification scope.
+        unsafe = re.compile(r"\b(?:semester\w*|mindestens|noch|nicht|kein\w*|nur|vollzeit|teilzeit|"
+                            r"w\u00e4hrend|bis|ab|schwerpunkt|master|bachelor|phd|doktor\w*|"
+                            r"certificate|zertifikat|required|erforderlich|zwingend|must|muss|"
+                            r"and|und|with|mit|through|until|remaining|preferably|idealerweise)\b")
+        if not all(re.fullmatch(r"[^\W\d_]+(?:[ -][^\W\d_]+){0,7}", field)
+                   and not unsafe.search(field) for field in fields):
+            return ()
+        return fields
+
+    def profile_enrollment_fields(parent: Mapping[str, Any]) -> set[str]:
+        # A named part of the actual degree field is evidence, not a degree
+        # family/classification inference. No comparable-field equivalence.
+        text = " ".join(str(parent.get("field") or "").casefold().split())
+        return {part.strip() for part in re.split(r"\s+(?:and|und|&)\s+", text) if part.strip()} | {text}
+
     def enrollment_span_is_unqualified(
         span: Mapping[str, Any], source: str, independent_clauses: list[Mapping[str, Any]],
-        *, partial_current_study: bool = False,
+        *, partial_current_study: bool = False, field_scoped: bool = False,
     ) -> bool:
         start, end = span.get("start"), span.get("end")
         if (span.get("source_field") != "description"
             or type(start) is not int or type(end) is not int
             or not 0 <= start < end <= len(source)
             or source[start:end] != span.get("text")
-            or not (simple_enrollment_statement(span.get("text")) or (partial_current_study
+            or not (simple_enrollment_statement(span.get("text")) or (field_scoped and field_enrollment_options(span.get("text"))) or (partial_current_study
                 and str(span.get("text")).strip().casefold() in {"du bist eingeschrieben", "eingeschrieben"}))):
             return False
         # A verified literal fragment is not necessarily the complete clause.
@@ -810,7 +838,65 @@ def _execute_requirement_aware_shortlist_stage(
         clauses = {str(c.get("occurrence_id") or ""): c for c in job.get("mandatory_clauses") or [] if isinstance(c, Mapping)}
         children = {str(child) for c in clauses.values() for child in c.get("child_occurrence_ids") or []}
         rows = []
-        for occurrence in build_requirement_occurrences(job):
+        source_text = job.get("description_cleaned") or job.get("description")
+        education_parents = {str(item.get("id")): item for item in profile.get("education") or []
+                             if isinstance(item, Mapping)}
+        occurrences = build_requirement_occurrences(job)
+        occurrence_map = {row.occurrence_id: row for row in occurrences}
+
+        def emit_enrollment(oid: str, item: Mapping[str, Any], *, partial: bool = False):
+            rows.append({"occurrence_id": oid, "requirement_id": oid,
+                    "support_status": "partial" if partial else "supported",
+                    "qualifier_status": "unverified" if partial else "verified", "evidence_id": item["evidence_id"],
+                    "reviewed": True, "provenance_grade": 2, "evidence_role": "education_enrollment",
+                    "content_hash": item["content_hash"], "projection_version": item["projection_version"]})
+
+        if isinstance(source_text, str):
+            for occurrence in occurrences:
+                c = clauses.get(occurrence.occurrence_id)
+                if (not c or c.get("clause_type") != "education" or c.get("source_grounding") != "verified"
+                    or occurrence.category != "required" or not occurrence.required or occurrence.qualifiers
+                    or occurrence.occurrence_id in children or c.get("compound_child")
+                    or occurrence.compound_operator not in (None, "OR")):
+                    continue
+                options = field_enrollment_options(occurrence.source_wording)
+                spans = c.get("source_spans") or []
+                if (not options or len(spans) != 1 or not isinstance(spans[0], Mapping)
+                    or field_enrollment_options(spans[0].get("text")) != options
+                    or not enrollment_span_is_unqualified(spans[0], source_text, [], field_scoped=True)):
+                    continue
+                parent_span = spans[0]
+                for item in active_evidence:
+                    parent = education_parents.get(str(item.get("parent_id")), {})
+                    matched = profile_enrollment_fields(parent).intersection(options) - {"", "einem vergleichbaren studiengang"}
+                    if not matched:
+                        continue
+                    if not occurrence.child_occurrence_ids:
+                        if allowed_occurrence_ids is None or occurrence.occurrence_id in allowed_occurrence_ids:
+                            emit_enrollment(occurrence.occurrence_id, item)
+                        continue
+                    # Scope a proof to its actual OR child. Never claim the
+                    # other named options, or an unlocated/forged leaf.
+                    for child_id in occurrence.child_occurrence_ids:
+                        leaf = clauses.get(child_id, {})
+                        child = occurrence_map.get(child_id)
+                        leaf_spans = leaf.get("source_spans") or []
+                        if (not child or child.qualifiers or child.child_occurrence_ids or not child.required
+                            or child.category != "required" or leaf.get("clause_type") != "education"
+                            or leaf.get("source_grounding") != "verified"
+                            or len(leaf_spans) != 1 or not isinstance(leaf_spans[0], Mapping)
+                            or (allowed_occurrence_ids is not None and child_id not in allowed_occurrence_ids)):
+                            continue
+                        span = leaf_spans[0]
+                        a, b = span.get("start"), span.get("end")
+                        if (span.get("source_field") == "description" and type(a) is int and type(b) is int
+                            and parent_span["start"] <= a < b <= parent_span["end"]
+                            and source_text[a:b] == span.get("text")
+                            and source_text[a:b].casefold() in matched
+                            and field_enrollment_options(child.source_wording) == (source_text[a:b].casefold(),)):
+                            emit_enrollment(child_id, item)
+
+        for occurrence in occurrences:
             c = clauses.get(occurrence.occurrence_id)
             partial_current_study = occurrence.source_wording.strip().rstrip(".").casefold() in {"eingeschrieben sein", "eingeschrieben"}
             if (not c or c.get("clause_type") != "education" or c.get("source_grounding") != "verified"
@@ -835,11 +921,7 @@ def _execute_requirement_aware_shortlist_stage(
             ):
                 continue
             for item in active_evidence:
-                rows.append({"occurrence_id": occurrence.occurrence_id, "requirement_id": occurrence.occurrence_id,
-                    "support_status": "partial" if partial_current_study else "supported",
-                    "qualifier_status": "unverified" if partial_current_study else "verified", "evidence_id": item["evidence_id"],
-                    "reviewed": True, "provenance_grade": 2, "evidence_role": "education_enrollment",
-                    "content_hash": item["content_hash"], "projection_version": item["projection_version"]})
+                emit_enrollment(occurrence.occurrence_id, item, partial=partial_current_study)
         return rows
 
     def assessment_rows_from_bundle(

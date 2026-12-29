@@ -21,6 +21,7 @@ import hashlib
 import json
 import math
 import re
+from collections import Counter
 from dataclasses import dataclass
 from typing import Any, Mapping
 
@@ -861,6 +862,32 @@ def build_requirement_occurrences(
         and (quote := exact_clause_quote(row, source or ""))
     ] if source_attested else []
 
+    # A plain qualification string can also be the legacy projection of a
+    # uniquely located education/mandatory clause. Preserve genuinely distinct
+    # typed records and ambiguous source scope; only suppress a generic string
+    # with exactly matching unqualified wording and an exact source witness.
+    generic_qualification_aliases: dict[str, int] = {}
+    if not source_attested and isinstance(source, str):
+        clause_wording_counts = Counter(mandatory_clause_alias_key(row) for row in clauses)
+        for row in clauses:
+            quote = exact_clause_quote(row, source)
+            key = mandatory_clause_alias_key(row)
+            if (key and quote and source.count(quote) == 1
+                    and clause_wording_counts[key] == 1
+                    and row.get("clause_type") in {"education", "mandatory"}
+                    and (row.get("occurrence_id") or (
+                        row.get("clause_type") == "mandatory"
+                        and mandatory_clause_alias_key(quote) == key
+                        and row.get("clause_id") == hashlib.sha256(
+                            f"mandatory\0{row.get('value')}".encode("utf-8")
+                        ).hexdigest()[:16]))
+                    and row.get("required") is True
+                    and row.get("source_grounding") == "verified"
+                    and row.get("occurrence_id") not in linked_structural_ids
+                    and not (row.get("compound_operator") or row.get("compound_child")
+                             or row.get("child_occurrence_ids") or row.get("qualifiers"))):
+                generic_qualification_aliases[key] = generic_qualification_aliases.get(key, 0) + 1
+
     def add_values(values: Any, category: str, default_source: str) -> None:
         if not isinstance(values, list):
             return
@@ -875,6 +902,9 @@ def build_requirement_occurrences(
                   and isinstance(value, str) and any(literal_skill_mention(quote, value) for quote in source_root_quotes)):
                 # The flat compatibility text is an exact substring of an
                 # already verified root, not an independent candidate fact.
+                continue
+            elif (default_source == "qualification" and isinstance(value, str)
+                  and generic_qualification_aliases.get(mandatory_clause_alias_key(value)) == 1):
                 continue
             elif (default_source in {"education", "qualification", "certification"}
                   and isinstance(value, str) and mandatory_clause_alias_key(value)

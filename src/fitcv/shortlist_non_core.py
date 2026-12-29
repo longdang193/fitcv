@@ -11,6 +11,7 @@ from fitcv.contracts import job_language_requirements
 from fitcv.fit_factors import _verified_expected_language_level
 from fitcv.source_clause_context import optional_source_heading, source_clause_context, strip_source_bullet
 from fitcv.language_requirements import (
+    _mentioned_languages,
     attested_cefr_range_levels,
     canonical_language_name,
     language_only_requirement_wording,
@@ -72,6 +73,24 @@ _CLAUSE_BOUNDARY = re.compile(r"[.!?;](?:\s+|$)|\n")
 _SCOPE_HEADING = re.compile(r"(?:required(?: qualifications| requirements| skills)?|requirements|qualifications|mandatory|anforderungen|qualifikationen|dein profil|ihr profil|your profile|language(?: skills| requirements)?|sprachkenntnisse|sprachkompetenz|sprachanforderungen)\s*:", re.I)
 
 
+def _language_scope_wording(text: str, language: str, *, modality: str, allow_coordinated: bool = False) -> bool:
+    # Normalize only grammar and common proficiency notation. The original
+    # source quotation, factor identity, and CEFR truth remain untouched.
+    text = re.sub(r"\bmind\.\s*(?=[ABC][12]\b)", "mindestens ", text, flags=re.I)
+    text = re.sub(r"\bsprachniveau\b", "Niveau", text, flags=re.I)
+    text = re.sub(r"^(?:du hast|sie haben)\s+", "", text, flags=re.I)
+    if modality == "preferred":
+        text = re.sub(r"\s+(?:as an advantage|is (?:an advantage|preferred)|would be an advantage|von vorteil)$", "", text, flags=re.I)
+    return language_only_requirement_wording(text, language, allow_coordinated=allow_coordinated)
+
+
+def _other_language_member(text: str, language: str, *, modality: str) -> bool:
+    names = _mentioned_languages(text)
+    return (len(names) == 1 and canonical_language_name(language).casefold() not in names
+            and not _NEGATION.search(text)
+            and all(_language_scope_wording(text, name, modality=modality) for name in names))
+
+
 def _quote_context_matches(quote: str, source: str, language: str, modality: str) -> bool:
     start = source.index(quote)  # unique exact quote checked by caller
     end = start + len(quote)
@@ -83,13 +102,31 @@ def _quote_context_matches(quote: str, source: str, language: str, modality: str
         return False
     if _SCOPE_HEADING.fullmatch(before) or (modality == "preferred" and optional_source_heading(before)):
         before = ""
+    # A language-only sentence can have explicitly distinct modalities:
+    # "Fluency in English, with German language skills as an advantage".
+    # Discard neither peer's qualifier nor unrelated skill/experience scope.
+    if modality == "required" and after.startswith(","):
+        peer = re.fullmatch(r",\s*with\s+(.+)", after, re.I)
+        if peer and re.search(r"\b(?:as an advantage|would be an advantage|is preferred)$", peer[1], re.I) \
+                and _other_language_member(peer[1], language, modality="preferred"):
+            after = ""
+    if modality == "preferred":
+        peer = re.fullmatch(r"(.+),\s*with", before, re.I)
+        if peer and not _OPTIONAL.search(peer[1]) and _other_language_member(peer[1], language, modality="required"):
+            before = ""
+    # Recognize the bounded affirmative lead-in and communication-purpose
+    # adjunct; these do not add a proficiency level or candidate qualification.
+    if re.fullmatch(r"(?:du hast|sie haben|f\u00fcr die t\u00e4tigkeit im [^\W\d_]+ sind)", before, re.I):
+        before = ""
+    if re.fullmatch(r",\s*um (?:eine )?(?:reibungslose )?kommunikation(?: mit [\w:]+)? sicherzustellen", after, re.I):
+        after = ""
     # Positive AND-enumeration: a complete language member can be separate
     # from an earlier skill. Do not cross a negation, optional marker, or OR,
     # nor accept a clipped qualification after the language phrase itself.
     if (re.search(r"\b(?:and|und|sowie)\s*$", before, re.I)
             and not _NEGATION.search(before) and not _OPTIONAL.search(before)
             and not re.search(r"\b(?:or|oder)\b", before, re.I)
-            and language_only_requirement_wording(quote, language, allow_coordinated=True)):
+            and _language_scope_wording(quote, language, modality=modality, allow_coordinated=True)):
         before = ""
     if not before and not after:
         # In a complete OR group the same full language quote may attest
@@ -103,7 +140,7 @@ def _quote_context_matches(quote: str, source: str, language: str, modality: str
     expanded = re.sub(r"\b(?:is|are) required\b", "required", expanded, flags=re.I)
     quoted_level = _verified_expected_language_level({"evidence": [quote]}, language)
     expanded_level = _verified_expected_language_level({"evidence": [expanded]}, language)
-    return (language_only_requirement_wording(expanded, language, allow_coordinated=True)
+    return (_language_scope_wording(expanded, language, modality=modality, allow_coordinated=True)
             and quoted_level == expanded_level
             and attested_cefr_range_levels([expanded], language) == attested_cefr_range_levels([quote], language)
             and qualitative_language_level(expanded, language) == qualitative_language_level(quote, language))
@@ -256,14 +293,24 @@ def project_ranking_language_scope(job: Mapping[str, Any], states: Sequence[dict
                     candidates = [
                         (key, detail) for key, detail in links
                         if key[1] == modality and _same_language_witnesses(key[4], quotes, source)
-                        and language_only_requirement_wording(wording, key[0])
-                        and all(language_only_requirement_wording(quote, key[0]) for quote in quotes)
+                        and _language_scope_wording(wording, key[0], modality=modality, allow_coordinated=True)
+                        and all(_language_scope_wording(quote, key[0], modality=modality, allow_coordinated=True) for quote in quotes)
                         and _qualifiers_match(qualifiers, key, wording)
                     ]
-        if len(candidates) != 1:
+        names = _mentioned_languages(wording)
+        if len(names) > 1:
+            # Delegate a shared, entirely language-only source clause only
+            # when all named languages have matching frozen factor witnesses.
+            if qualifiers or len(candidates) != len(names) or {key[0] for key, _ in candidates} != names:
+                result.append(state)
+                continue
+        elif len(candidates) != 1:
             result.append(state)
             continue
-        _, detail = candidates[0]
+        details = {detail["factor_index"]: detail for _, detail in candidates}
+        detail, *other_details = details.values()
+        if other_details:
+            detail = {**detail, "related_factors": other_details}
         result.append({
             **state,
             "category": RANKING_LANGUAGE_SCOPE,
@@ -285,8 +332,11 @@ def ranking_language_scope_summary(states: Sequence[Mapping[str, Any]]) -> list[
         detail = state.get("ranking_language_factor")
         if state.get("category") != RANKING_LANGUAGE_SCOPE or not isinstance(detail, Mapping):
             continue
-        group = groups.setdefault(detail["factor_index"], {**detail, "occurrences": []})
-        group["occurrences"].append({key: state.get(key) for key in (
-            "occurrence_id", "source_requirement_id", "source_wording", "source_category"
-        )})
+        for factor in (detail, *(detail.get("related_factors") or [])):
+            group = groups.setdefault(factor["factor_index"], {
+                **{k: v for k, v in factor.items() if k != "related_factors"}, "occurrences": [],
+            })
+            group["occurrences"].append({key: state.get(key) for key in (
+                "occurrence_id", "source_requirement_id", "source_wording", "source_category"
+            )})
     return [groups[index] for index in sorted(groups)]
