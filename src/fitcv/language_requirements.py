@@ -97,6 +97,106 @@ def explicit_language_level(evidence: Any, language: str, level: str) -> bool:
     return False
 
 
+# Keep every component of a range on the same quoted language. A lower
+# endpoint is a conservative threshold only for an explicit contiguous range
+# or choice, not for arbitrary multiple CEFR mentions in a requirement.
+_CEFR_TOKEN = r"(?<!\w)[ABC][12](?!\w)"
+_CEFR_RANGE = (
+    rf"(?:{_CEFR_TOKEN}(?:\s*(?:[/\-\u2013\u2014]|\b(?:to|bis|or|oder)\b)\s*{_CEFR_TOKEN})+"
+    rf"|\bbetween\s+{_CEFR_TOKEN}\s+and\s+{_CEFR_TOKEN}|\bzwischen\s+{_CEFR_TOKEN}\s+und\s+{_CEFR_TOKEN})"
+)
+_CEFR_SEQUENCE = rf"(?:{_CEFR_RANGE}|{_CEFR_TOKEN})"
+_CEFR_PREFIX = r"\s*[:(\-]?\s*(?:(?:auf|at|mindestens|at\s+least|minimum|level|Niveau)\s+)*"
+_CEFR_SUFFIX = r"\s*\)?\s*[- ]?(?:Niveau|level)?\s*(?:in\s+)?"
+_CEFR_ORDER = ("a1", "a2", "b1", "b2", "c1", "c2")
+
+
+def _direct_cefr_spans(text: str, language: str) -> set[tuple[int, int]]:
+    lang = _language_expression(language)
+    return {
+        match.span("levels")
+        for pattern in (
+            rf"{lang}{_CEFR_PREFIX}(?P<levels>{_CEFR_SEQUENCE})",
+            rf"(?P<levels>{_CEFR_SEQUENCE}){_CEFR_SUFFIX}{lang}",
+        )
+        for match in re.finditer(pattern, text, re.I)
+    }
+
+
+def attested_cefr_range_levels(evidence: Any, language: str) -> tuple[str, ...] | None:
+    """Return a directly-attached CEFR range's exact attested endpoints.
+
+    Insist on a contiguous range in a quote. Additional levels must either
+    belong uniquely to another language in that quote, or be absent. Separate,
+    possibly contradictory requirements are not flattened into a minimum.
+    """
+    if not language:
+        return None
+    target_name = canonical_language_name(language).casefold()
+    quotes = list(dict.fromkeys(_wording(evidence)))
+    if not any(re.search(_CEFR_RANGE, quote, re.I) for quote in quotes):
+        return None
+    ranges: set[tuple[str, ...]] = set()
+    for quote in quotes:
+        if not language_mentioned(quote, language):
+            continue
+        tokens = list(re.finditer(_CEFR_TOKEN, quote, re.I))
+        if not tokens:
+            continue
+        if re.search(r"\b(?:not|no|kein\w*|nicht|ohne)\b", quote, re.I):
+            return None
+        target_spans = _direct_cefr_spans(quote, language)
+        other_spans = {
+            span
+            for other in _mentioned_languages(quote) - {target_name}
+            for span in _direct_cefr_spans(quote, other)
+        }
+        range_spans = {
+            span for span in target_spans
+            if re.fullmatch(_CEFR_RANGE, quote[slice(*span)], re.I)
+        }
+        if not range_spans:
+            if target_spans or any(
+                not any(start <= token.start() and token.end() <= end for start, end in other_spans)
+                for token in tokens
+            ):
+                return None
+            continue
+        if len(range_spans) != 1 or target_spans != range_spans:
+            return None
+        start, end = next(iter(range_spans))
+        if any(start < other_end and other_start < end for other_start, other_end in other_spans):
+            return None
+        if any(
+            not (start <= token.start() and token.end() <= end)
+            and not any(left <= token.start() and token.end() <= right for left, right in other_spans)
+            for token in tokens
+        ):
+            return None
+        levels = [match.group(0).casefold() for match in tokens if start <= match.start() and match.end() <= end]
+        if len(set(levels)) < 2:
+            return None
+        ranges.add(tuple(sorted(set(levels), key=_CEFR_ORDER.index)))
+    return next(iter(ranges)) if len(ranges) == 1 else None
+
+
+def attested_cefr_range_minimum(evidence: Any, language: str) -> str | None:
+    levels = attested_cefr_range_levels(evidence, language)
+    return levels[0] if levels else None
+
+
+def attested_cefr_range_is_preferred(evidence: Any, language: str) -> bool:
+    """An explicitly optional single-language range must not become a gap."""
+    quotes = [quote for quote in _wording(evidence) if language_mentioned(quote, language)]
+    return bool(quotes) and all(
+        re.search(r"\b(?:preferred|optional|advantageous|nice[ -]to[ -]have|a\s+plus|an\s+advantage|"
+                  r"von\s+vorteil|w[uü]nschenswert|ideally|idealerweise)\b", quote, re.I)
+        and not re.search(r"\b(?:required|mandatory|must|must[ -]have|erforderlich|zwingend|voraussetzung)\b", quote, re.I)
+        and len(_mentioned_languages(quote)) <= 1
+        for quote in quotes
+    ) and attested_cefr_range_minimum(evidence, language) is not None
+
+
 def qualitative_language_level(evidence: Any, language: str) -> str:
     """Return quoted qualitative proficiency, never invent a CEFR level.
 
@@ -127,6 +227,29 @@ def qualitative_language_level(evidence: Any, language: str) -> str:
     return max(levels, key=lambda value: _QUALITATIVE_RANK[value], default="unspecified")
 
 
+def _language_or_connects(quote: str, left: str, right: str) -> bool:
+    # Qualifiers may precede or follow a named language. A CEFR slash
+    # inside a qualifier is not a connector between two languages.
+    typed_left = rf"(?:{_CEFR_PREFIX}{_CEFR_SEQUENCE}\s*\)?)?"
+    typed_right = rf"(?:{_CEFR_SEQUENCE}{_CEFR_SUFFIX})?"
+    return bool(re.search(
+        rf"{left}{typed_left}\s*-?\s*(?:(?:and|und)\s*/\s*)?(?:or|oder)\s+{typed_right}{right}",
+        quote, re.I,
+    ))
+
+
+def has_language_alternative(evidence: Any, language: str) -> bool:
+    """Identify a quoted language disjunction even if a model omitted a peer."""
+    target = canonical_language_name(language).casefold()
+    lang = _language_expression(language)
+    return any(
+        _language_or_connects(quote, lang, peer) or _language_or_connects(quote, peer, lang)
+        for quote in _wording(evidence)
+        for other in _mentioned_languages(quote) - {target}
+        for peer in [_language_expression(other)]
+    )
+
+
 def language_alternative_group(requirements: list[dict[str, Any]]) -> list[tuple[int, ...]]:
     """Identify alternative-language records with one shared, explicit OR quote."""
     groups: dict[tuple[str, str], list[int]] = {}
@@ -140,7 +263,9 @@ def language_alternative_group(requirements: list[dict[str, Any]]) -> list[tuple
         if len(indices) != 2:
             continue
         languages = [_language_expression(str(requirements[index].get("language"))) for index in indices]
-        if any(re.search(rf"{left}\s*-?\s*(?:(?:and|und)\s*/\s*)?(?:or|oder)\s+{right}", quote, re.I)
+        if len(_mentioned_languages(quote)) > 2:
+            continue
+        if any(_language_or_connects(quote, left, right)
                for left in languages for right in languages if left != right):
             result.append(tuple(indices))
     return result
