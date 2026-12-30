@@ -1770,7 +1770,37 @@ def _render_proof_console_diagnostics(run: PipelineRun) -> list[dict[str, Any]]:
     return diagnostics
 
 
-def _stage_artifacts_by_id(run: PipelineRun) -> dict[str, dict[str, Any]]:
+def _hydrate_cv_semantic_retrieval(
+    run: PipelineRun, stages: dict[str, Any],
+) -> dict[str, Any] | None:
+    """Derive historical diagnostics on explicit inspection, never rewrite the saved run."""
+    cv = stages.get("cv_generation")
+    if not isinstance(cv, dict):
+        return None
+    decision = cv.get("decision_summary")
+    if isinstance(decision, dict) and isinstance(decision.get("semantic_retrieval"), dict):
+        return decision["semantic_retrieval"]
+    if cv.get("status") not in {"completed", "failed"}:
+        return None
+    debug = _load_json_object(run.cv_generation_debug_json)
+    if not isinstance(debug, dict):
+        return None
+    records = debug.get("debug_records") or debug.get("cv_generation_debug_records")
+    if not isinstance(records, list) or not any(isinstance(record, dict) for record in records):
+        return None
+    from fitcv.pipeline_stage_artifacts import summarize_cv_semantic_retrieval
+
+    summary = summarize_cv_semantic_retrieval([record for record in records if isinstance(record, dict)])
+    summary["summary_origin"] = "persisted_cv_debug"
+    if isinstance(debug.get("snapshot_complete"), bool):
+        summary["snapshot_complete"] = debug["snapshot_complete"]
+    cv["decision_summary"] = {**(decision if isinstance(decision, dict) else {}), "semantic_retrieval": summary}
+    return summary
+
+
+def _stage_artifacts_by_id(
+    run: PipelineRun, *, include_cv_semantic_retrieval: bool = False,
+) -> dict[str, dict[str, Any]]:
     payload = _load_stage_transition_artifacts_payload(run)
     artifacts = payload.get("artifacts")
     if not isinstance(artifacts, dict):
@@ -1778,6 +1808,8 @@ def _stage_artifacts_by_id(run: PipelineRun) -> dict[str, dict[str, Any]]:
     stages = artifacts.get("stages")
     if not isinstance(stages, dict):
         return {}
+    if include_cv_semantic_retrieval:
+        _hydrate_cv_semantic_retrieval(run, stages)
     result: dict[str, dict[str, Any]] = {}
     for stage_id, stage_payload in stages.items():
         if isinstance(stage_payload, dict):
@@ -2144,7 +2176,9 @@ def _latest_reuse_anomaly_summary(events: list[RunEvent]) -> dict[str, Any]:
         "occurred_at": None,
         "occurred_at_display": None,
     }
-def _build_stage_slice_payload(run: PipelineRun, stage_id: str) -> dict[str, Any] | None:
+def _build_stage_slice_payload(
+    run: PipelineRun, stage_id: str, *, include_cv_semantic_retrieval: bool = False,
+) -> dict[str, Any] | None:
     if stage_id not in BUNDLE_STAGE_IDS:
         return None
     artifact_payload = _load_stage_transition_artifacts_payload(run)
@@ -2152,6 +2186,8 @@ def _build_stage_slice_payload(run: PipelineRun, stage_id: str) -> dict[str, Any
         return None
     artifacts = artifact_payload.get("artifacts") or {}
     stages = artifacts.get("stages") or {}
+    if include_cv_semantic_retrieval and stage_id == "cv_generation" and isinstance(stages, dict):
+        _hydrate_cv_semantic_retrieval(run, stages)
     stage_artifact = stages.get(stage_id)
     if not isinstance(stage_artifact, dict):
         return None
@@ -6120,6 +6156,31 @@ def _timeline_semantic_outcome(event: RunEvent, payload: dict[str, Any]) -> str:
     if stage in {"pipeline_complete", "pipeline_compute_complete"}:
         return "summary"
     return "normal_progress"
+def _semantic_retrieval_message_parts(semantic: Any) -> list[str]:
+    if not isinstance(semantic, dict) or not semantic.get("jobs_total"):
+        return []
+    details = [
+        f"semantic retrieval used in {semantic.get('semantic_jobs', 0)}/{semantic['jobs_total']} jobs"
+    ]
+    for key, label in (
+        ("fallback_jobs", "lexical fallback"),
+        ("disabled_jobs", "embeddings disabled"),
+        ("unavailable_jobs", "semantic comparisons unavailable"),
+        ("unobserved_jobs", "retrieval unobserved"),
+        ("historical_only_jobs", "historical retrieval only"),
+    ):
+        if semantic.get(key):
+            details.append(f"{semantic[key]} {label}")
+    counts = semantic.get("embedding_counts")
+    if isinstance(counts, dict):
+        candidate = counts.get("candidate_evidence") or {}
+        context = counts.get("job_context") or {}
+        fresh = int(candidate.get("fresh") or 0) + int(context.get("fresh") or 0)
+        reused = int(candidate.get("reused") or 0) + int(context.get("reused") or 0)
+        details.append(f"{fresh} fresh vectors, {reused} cache lookups")
+    return details
+
+
 def _timeline_stage_summary_message(
     event: RunEvent,
     stage_artifacts_by_id: dict[str, dict[str, Any]],
@@ -6583,27 +6644,7 @@ def _timeline_stage_summary_message(
             details.append(f"{reused_cv_generation} reused")
         if fresh_cv_generation is not None:
             details.append(f"{fresh_cv_generation} fresh")
-        semantic = decision.get("semantic_retrieval")
-        if isinstance(semantic, dict) and semantic.get("jobs_total"):
-            semantic_jobs = semantic.get("semantic_jobs", 0)
-            total = semantic["jobs_total"]
-            details.append(f"semantic retrieval used in {semantic_jobs}/{total} jobs")
-            for key, label in (
-                ("fallback_jobs", "lexical fallback"),
-                ("disabled_jobs", "embeddings disabled"),
-                ("unavailable_jobs", "semantic comparisons unavailable"),
-                ("unobserved_jobs", "retrieval unobserved"),
-                ("historical_only_jobs", "historical retrieval only"),
-            ):
-                if semantic.get(key):
-                    details.append(f"{semantic[key]} {label}")
-            counts = semantic.get("embedding_counts")
-            if isinstance(counts, dict):
-                candidate = counts.get("candidate_evidence") or {}
-                job_context = counts.get("job_context") or {}
-                fresh = int(candidate.get("fresh") or 0) + int(job_context.get("fresh") or 0)
-                reused = int(candidate.get("reused") or 0) + int(job_context.get("reused") or 0)
-                details.append(f"{fresh} fresh vectors, {reused} cache lookups")
+        details.extend(_semantic_retrieval_message_parts(decision.get("semantic_retrieval")))
         if details:
             return f"CV generation complete: {', '.join(details)}"
     return event.message
@@ -14387,6 +14428,38 @@ def create_app(
             }
             for event in result.get("events", [])
         ]
+        for event in events:
+            if event["operation"] == "layer3_shortlist" and event["message"].startswith("Requirement-aware shortlist:"):
+                event["message"] += " (deterministic proof only; embeddings deferred to CV retrieval when enabled)"
+            elif event["operation"] == "shortlist_degraded_selection":
+                payload = event["payload"] or {}
+                if (isinstance(payload, dict) and payload.get("semantic_fallback_jobs") == 0
+                        and isinstance(payload.get("high_unknown_core_jobs"), int)
+                        and payload["high_unknown_core_jobs"] > 0):
+                    event["message"] = (
+                        "Shortlisting used profile relevance fallback because core proof coverage was incomplete"
+                        " (no semantic fallback recorded)"
+                    )
+        # A terminal event page is an explicit inspection of a completed run.
+        # Avoid fetching large compatibility artifacts during regular live polling;
+        # use existing stage diagnostics or a single historical CV debug snapshot.
+        terminal_events = [event for event in events if event["operation"] in {
+            "pipeline_complete", "pipeline_compute_complete",
+        }]
+        if terminal_events:
+            try:
+                run = get_run(run_id)
+                if run is not None:
+                    stages = _stage_artifacts_by_id(run, include_cv_semantic_retrieval=True)
+                    summary = ((stages.get("cv_generation") or {}).get("decision_summary") or {}).get("semantic_retrieval")
+                    details = _semantic_retrieval_message_parts(summary)
+                    if details:
+                        for event in terminal_events:
+                            event["message"] += " - " + "; ".join(details)
+                            event["payload"] = {**(event["payload"] or {}), "semantic_retrieval": summary}
+            except (sqlite3.Error, TypeError, ValueError, AttributeError):
+                # Optional diagnostics must not make Console unavailable.
+                logger.warning("Semantic retrieval diagnostics unavailable for run %s", run_id)
         conflict_count = (
             int(result["integrity_conflict_count"])
             if result.get("integrity_conflict_count") is not None
@@ -16106,7 +16179,7 @@ def create_app(
         events = get_events(run_id, client=client)
         process_console = get_process_events("pipeline", run_id, limit=timeline_limit)
         render_proof_console_diagnostics = _render_proof_console_diagnostics(run)
-        stage_artifacts_by_id = _stage_artifacts_by_id(run)
+        stage_artifacts_by_id = _stage_artifacts_by_id(run, include_cv_semantic_retrieval=True)
         stage_quality_metrics = _stage_quality_metrics_from_stage_artifacts(stage_artifacts_by_id)
         stage_quality_metric_rows = _build_stage_quality_metric_rows(stage_quality_metrics)
         late_stage_reuse_metrics = _late_stage_reuse_metrics_from_stage_artifacts(stage_artifacts_by_id)
@@ -17616,7 +17689,12 @@ def create_app(
         if not run.stage_transition_artifacts_json:
             raise HTTPException(status_code=404, detail="Stage transition artifacts export is not available for this run")
         try:
-            pretty_json = pretty_json_string(run.stage_transition_artifacts_json)
+            parsed = _json.loads(run.stage_transition_artifacts_json)
+            if isinstance(parsed, dict) and isinstance(parsed.get("artifacts"), dict):
+                stages = parsed["artifacts"].get("stages")
+                if isinstance(stages, dict):
+                    _hydrate_cv_semantic_retrieval(run, stages)
+            pretty_json = _json.dumps(parsed, ensure_ascii=False, indent=2)
         except (_json.JSONDecodeError, TypeError, ValueError) as exc:
             raise HTTPException(status_code=409, detail=f"Stage transition artifacts JSON invalid: {exc}")
         return Response(
@@ -17630,7 +17708,7 @@ def create_app(
         run = get_run(run_id, client=client)
         if run is None:
             raise HTTPException(status_code=404, detail="Run not found")
-        payload = _build_stage_slice_payload(run, stage_id)
+        payload = _build_stage_slice_payload(run, stage_id, include_cv_semantic_retrieval=True)
         if payload is None:
             raise HTTPException(status_code=404, detail="Stage artifact is not available for this run")
         return Response(
