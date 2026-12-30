@@ -21962,3 +21962,92 @@ def test_embedding_configuration_credential_and_probe_are_secret_safe(monkeypatc
     assert not client.get("/settings/pipeline").json()["data"]["embedding_readiness"]["credential_configured"]
     assert not client.post(root + "/actions/test").json()["data"]["verified"]
     assert resolve_gemini_embedding_credential() == ("backend-test-only", "environment")
+
+def test_historical_semantic_diagnostics_are_derived_only_on_explicit_inspection():
+    from fitcv_cp.models import PipelineRun, RunStatus, build_process_event
+    from fitcv_cp.app import _stage_artifacts_by_id
+
+    alignment = {
+        "requested_enabled": True, "enabled": True,
+        "embedding_backend": {"backend_id": "google_gemini"},
+        "embedding_counts": {
+            "candidate_evidence": {"fresh": 2, "reused": 3},
+            "job_context": {"fresh": 4, "reused": 5},
+        },
+        "lexical_fallback_channels": [],
+    }
+    artifact_json = json.dumps({"artifacts": {"stages": {"cv_generation": {
+        "status": "completed", "decision_summary": {"other": "retained"},
+    }}}})
+    debug_json = json.dumps({
+        "snapshot_complete": True,
+        "debug_records": [{"markdown_native": True, "evidence_used": [
+            {"semantic_alignment": alignment}, {"semantic_alignment": alignment},
+        ]}],
+    })
+    now = datetime.datetime.now(datetime.timezone.utc)
+    run = PipelineRun(
+        run_id="historical-semantic",
+        status=RunStatus.SUCCEEDED,
+        triggered_by="admin", trigger_source="web",
+        jobs_path="data/example.json", config_path=".env.yaml", created_at=now,
+        stage_transition_artifacts_json=artifact_json,
+        cv_generation_debug_json=debug_json,
+    )
+    ordinary = _stage_artifacts_by_id(run)
+    assert "semantic_retrieval" not in ordinary["cv_generation"]["decision_summary"]
+
+    app = _app()
+    client = TestClient(app)
+    terminal = build_process_event(
+        process_type="pipeline", process_id=run.run_id, operation="pipeline_compute_complete",
+        state="recorded", level="info", message="Pipeline compute complete",
+        event_id="terminal", recorded_at=now,
+    )
+    progress = build_process_event(
+        process_type="pipeline", process_id=run.run_id, operation="ranking",
+        state="progress", level="info", message="Ranking",
+        event_id="progress", recorded_at=now,
+    )
+    shortlist = build_process_event(
+        process_type="pipeline", process_id=run.run_id, operation="layer3_shortlist",
+        state="recorded", level="info", message="Requirement-aware shortlist: 50 admitted",
+        event_id="shortlist", recorded_at=now,
+    )
+    warning = build_process_event(
+        process_type="pipeline", process_id=run.run_id, operation="shortlist_degraded_selection",
+        state="recorded", level="warning", message="Shortlisting used profile relevance fallback because semantic retrieval or core coverage was incomplete",
+        payload={"semantic_fallback_jobs": 0, "high_unknown_core_jobs": 343},
+        event_id="warning", recorded_at=now,
+    )
+    app.state.run_store.get_process_events_fn = lambda *args, **kwargs: {"events": [terminal]}
+    with patch("fitcv_cp.app.sqlite_store_module.run_exists", return_value=True), patch("fitcv_cp.app.get_run", return_value=run) as getrun:
+        response = client.get(f"/runs/{run.run_id}/events?direction=before")
+        assert response.status_code == 200
+        assert getrun.call_count == 1
+        event = response.json()["data"][0]
+        assert "semantic retrieval used in 1/1 jobs" in event["message"]
+        assert "6 fresh vectors, 8 cache lookups" in event["message"]
+        summary = event["payload"]["semantic_retrieval"]
+        assert summary["summary_origin"] == "persisted_cv_debug"
+        assert summary["snapshot_complete"] is True
+        assert summary["embedding_counts"] == alignment["embedding_counts"]
+
+        app.state.run_store.get_process_events_fn = lambda *args, **kwargs: {"events": [progress, shortlist, warning]}
+        getrun.reset_mock()
+        response = client.get(f"/runs/{run.run_id}/events?direction=after")
+        assert response.status_code == 200
+        assert response.json()["data"][0]["message"] == "Ranking"
+        assert "deterministic proof only" in response.json()["data"][1]["message"]
+        assert "no semantic fallback recorded" in response.json()["data"][2]["message"]
+        getrun.assert_not_called()
+
+        full = client.get(f"/admin/runs/{run.run_id}/stage-artifacts.json")
+        assert full.status_code == 200
+        assert full.json()["artifacts"]["stages"]["cv_generation"]["decision_summary"]["semantic_retrieval"] == summary
+        stage = client.get(f"/admin/runs/{run.run_id}/stage-artifacts/cv_generation.json")
+        assert stage.status_code == 200
+        assert stage.json()["stage_artifact"]["decision_summary"]["semantic_retrieval"] == summary
+
+    assert run.stage_transition_artifacts_json == artifact_json
+    assert run.cv_generation_debug_json == debug_json
