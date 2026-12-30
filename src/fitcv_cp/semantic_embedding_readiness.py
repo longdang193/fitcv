@@ -73,7 +73,45 @@ def _has_model_files(path: Path) -> bool:
         return False
 
 
-def build_semantic_embedding_readiness(settings: dict[str, Any]) -> dict[str, Any]:
+def _apply_last_test(
+    payload: dict[str, Any], settings: dict[str, Any],
+    verification: dict[str, Any] | None, credential_revision: str | None,
+) -> None:
+    from fitcv_cp.embedding_verification import embedding_contract
+
+    if (
+        not verification
+        or settings.get("evidence_retrieval.semantic_alignment.enabled") is False
+        or verification.get("contract") != embedding_contract(settings)
+        or verification.get("credential_revision") != credential_revision
+        or not isinstance(verification.get("verified"), bool)
+        or not isinstance(verification.get("tested_at"), str)
+        or not verification["tested_at"]
+        or payload.get("degradation_reason")
+        or (payload.get("mode") == "online" and not credential_revision)
+    ):
+        return
+    passed = verification["verified"]
+    payload.update(
+        last_test_status="passed" if passed else "failed",
+        last_test_at=verification["tested_at"],
+        ready=passed,
+        status_label="Last Test Passed" if passed else "Last Test Failed",
+        detail=(
+            "The last explicit test verified this saved configuration and vector dimension. Current availability is not checked automatically."
+            if passed else
+            f"{verification.get('detail') or 'The last embedding test failed.'} Retry the saved configuration test to verify current availability."
+        ),
+    )
+    if payload["mode"] == "online":
+        payload["credential_verified"] = passed
+    else:
+        payload["model_loading_verified"] = passed
+
+
+def build_semantic_embedding_readiness(
+    settings: dict[str, Any], *, verification: dict[str, Any] | None = None,
+) -> dict[str, Any]:
     """Describe embedding readiness without provider calls, model loads, or secrets."""
     backend = str(settings.get("evidence_retrieval.semantic_alignment.embedding_backend") or "google_gemini")
     model = str(settings.get("evidence_retrieval.semantic_alignment.model") or "gemini-embedding-001")
@@ -96,6 +134,8 @@ def build_semantic_embedding_readiness(settings: dict[str, Any]) -> dict[str, An
         "model": model,
         "dimension": dimension,
         "ready": False,
+        "last_test_status": None,
+        "last_test_at": None,
         "status_label": "Incompatible Configuration" if not compatible else "Readiness Unverified",
         "detail": "Embedding mode, backend, model, and dimension do not form a supported combination. Embedding comparisons degrade to lexical retrieval.",
         "degradation_reason": "incompatible_embedding_configuration" if not compatible else None,
@@ -123,6 +163,14 @@ def build_semantic_embedding_readiness(settings: dict[str, Any]) -> dict[str, An
             ),
             degradation_reason=None if configured else "embedding_credential_missing",
         )
+        if configured and verification:
+            from fitcv_cp.embedding_verification import credential_revision, embedding_contract
+
+            if (
+                settings.get("evidence_retrieval.semantic_alignment.enabled") is not False
+                and verification.get("contract") == embedding_contract(settings)
+            ):
+                _apply_last_test(payload, settings, verification, credential_revision(secret))
     elif mode == "offline":
         files_available = _local_model_files_available(model)
         payload.update(
@@ -142,6 +190,8 @@ def build_semantic_embedding_readiness(settings: dict[str, Any]) -> dict[str, An
             ),
             degradation_reason=None if files_available else "offline_embedding_model_missing",
         )
+        if files_available:
+            _apply_last_test(payload, settings, verification, None)
     else:
         payload.update(
             credential_configured=None,

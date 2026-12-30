@@ -23,14 +23,15 @@ export const EmbeddingConfigurationPage: React.FC = () => {
   const [busy, setBusy] = useState(true);
   const [error, setError] = useState("");
   const [feedback, setFeedback] = useState("");
-  const [verified, setVerified] = useState<boolean | null>(null);
-  const apply = (data: Settings) => { setSettings(data); setDraft(data.values); setKey(""); setVerified(null); };
+  const [feedbackVariant, setFeedbackVariant] = useState<"success" | "warn">("success");
+  const apply = (data: Settings) => { setSettings(data); setDraft(data.values); setKey(""); setFeedbackVariant("success"); };
   const load = async () => {
     const result = await apiClient.get<{ data: Settings }>("/settings/pipeline");
     apply(result.data.data);
+    return result.data.data;
   };
-  const perform = async (action: () => Promise<void>) => {
-    setBusy(true); setError(""); setFeedback(""); setVerified(null);
+  const perform = async (action: () => Promise<unknown>) => {
+    setBusy(true); setError(""); setFeedback(""); setFeedbackVariant("success");
     try { await action(); } catch (e) { setError(getApiErrorMessage(e, "Embedding configuration request failed.")); }
     finally { setBusy(false); }
   };
@@ -48,7 +49,7 @@ export const EmbeddingConfigurationPage: React.FC = () => {
     (savedReadiness.mode === "online" || savedReadiness.mode === "offline") &&
     !settings.embedding_readiness?.degradation_reason);
   const updateDraft = (values: Record<string, any>) => {
-    setDraft(values); setKey(""); setError(""); setFeedback(""); setVerified(null);
+    setDraft(values); setKey(""); setError(""); setFeedback(""); setFeedbackVariant("success");
   };
   const discard = () => {
     if (settings) updateDraft(settings.values);
@@ -71,8 +72,18 @@ export const EmbeddingConfigurationPage: React.FC = () => {
   const test = () => void perform(async () => {
     if (!settings || !canTest) return;
     const result = await apiClient.post<{ data: { verified: boolean; detail: string; revision: string } }>("/settings/embedding/actions/test");
-    if (result.data.data.revision !== settings.revision) { await load(); throw new Error("Settings changed. Review and test again."); }
-    setVerified(result.data.data.verified); setFeedback(result.data.data.detail);
+    const refreshed = await load();
+    if (Object.keys(embeddingChanges(settings.values, refreshed.values)).length) {
+      throw new Error("Embedding settings changed. Review and test again.");
+    }
+    // Both pages render the persisted receipt. Keep the immediate message for
+    // failures or concurrent changes without temporarily claiming verification.
+    setFeedbackVariant(result.data.data.verified && refreshed.embedding_readiness.last_test_status === "passed" ? "success" : "warn");
+    setFeedback(
+      result.data.data.verified && refreshed.embedding_readiness.last_test_status !== "passed"
+        ? "Test completed, but the result is no longer valid for the saved configuration. Review and test again."
+        : result.data.data.detail
+    );
   });
 
   return <div className="content-container">
@@ -85,7 +96,7 @@ export const EmbeddingConfigurationPage: React.FC = () => {
       : <ErrorState title="Failed to load Embedding Configuration" message={error || "Configuration could not be loaded."} actionLabel="Retry" onRetry={() => void perform(load)} />)
       : <div className="embedding-stack">
       {error && <Notice variant="error">{error}</Notice>}
-      {feedback && <Notice variant={verified === false ? "warn" : "success"}>{feedback}</Notice>}
+      {feedback && <Notice variant={feedbackVariant}>{feedback}</Notice>}
       <section className="section-card embedding-section" aria-labelledby="embedding-model-title">
         <h3 id="embedding-model-title">Embedding Model</h3>
         <p className="embedding-copy">Choose the embedding backend used to compare job requirements with candidate-profile evidence.</p>
@@ -120,10 +131,9 @@ export const EmbeddingConfigurationPage: React.FC = () => {
       </section>}
       {savedReadiness && <section className="section-card embedding-section" aria-labelledby="embedding-readiness-title">
         <div className="embedding-row"><h3 id="embedding-readiness-title">Saved Configuration Readiness</h3>
-          <StatusBadge status={verified === true ? "success" : verified === false ? "warn" : savedReadiness.badgeStatus} label={verified === true ? "Test passed" : verified === false ? "Test failed" : savedReadiness.badgeLabel} /></div>
+          <StatusBadge status={savedReadiness.badgeStatus} label={savedReadiness.badgeLabel} /></div>
         <p className="embedding-copy">{savedReadiness.modeLabel} · {savedReadiness.model} · {savedReadiness.dimension ?? "Unknown"} dimensions</p>
-        {verified === null ? <Notice variant={savedReadiness.badgeStatus === "warn" ? "warn" : "info"}>{savedReadiness.readinessSummary}</Notice>
-          : <Notice variant={verified ? "success" : "warn"}>{verified ? "Connection and vector dimensions verified." : "Verification failed. Review the error and retry."}</Notice>}
+        <Notice variant={savedReadiness.badgeStatus === "warn" ? "warn" : savedReadiness.badgeStatus === "success" ? "success" : "info"}>{savedReadiness.readinessSummary}</Notice>
         {savedReadiness.offlineScopeNotice && <p className="field-hint embedding-hint">{savedReadiness.offlineScopeNotice}</p>}
         <div className="embedding-row embedding-test-row"><p className="embedding-copy embedding-field-copy">{dirty ? "Save or discard model changes before testing the saved configuration." : "Test connectivity and vector dimensions using fixed sample text, not your profile or job data."}</p>
           <Button disabled={busy || !canTest} onClick={test}>Test saved configuration</Button></div>

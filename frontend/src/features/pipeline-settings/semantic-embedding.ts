@@ -57,6 +57,8 @@ export interface SemanticReadinessPayload {
   dimension?: number | null;
   credential_configured?: boolean | null;
   credential_verified?: boolean | null;
+  last_test_status?: "passed" | "failed" | null;
+  last_test_at?: string | null;
   local_files_available?: boolean | null;
   model_loading_verified?: boolean | null;
   ready?: boolean | null;
@@ -331,7 +333,7 @@ export function deriveSemanticReadinessView(params: {
 }): SemanticReadinessView {
   const { values, serverData, capabilities } = params;
   const enabled = values[SEMANTIC_ALIGNMENT_ENABLED_KEY] !== false;
-  const readiness: SemanticReadinessPayload | null =
+  const savedReadiness: SemanticReadinessPayload | null =
     (serverData?.embedding_readiness ||
       serverData?.readiness?.embeddings ||
       serverData?.readiness?.embedding ||
@@ -346,6 +348,17 @@ export function deriveSemanticReadinessView(params: {
   const model = String(values[SEMANTIC_ALIGNMENT_MODEL_KEY] || "gemini-embedding-001");
   const dimension = resolveEffectiveEmbeddingDimension(values);
   const modeLabel = resolveModeLabel(mode);
+  // The dialog may show a draft. Never apply a saved test to a different
+  // backend/model/dimension; missing fields are accepted for older responses.
+  const readiness = savedReadiness &&
+    (savedReadiness.backend == null || savedReadiness.backend === backend) &&
+    (savedReadiness.model == null || savedReadiness.model === model) &&
+    (savedReadiness.dimension == null || savedReadiness.dimension === dimension)
+    ? savedReadiness : null;
+  const lastTestAt = readiness?.last_test_at ? new Date(readiness.last_test_at) : null;
+  const lastTestTime = lastTestAt && !Number.isNaN(lastTestAt.getTime())
+    ? ` Last tested: ${lastTestAt.toLocaleString()}.` : "";
+
 
   const schemaLocked =
     !capabilities.modeEditable && !capabilities.modelEditable && !capabilities.dimensionEditable;
@@ -422,12 +435,15 @@ export function deriveSemanticReadinessView(params: {
       readinessSummary =
         readiness?.detail ||
         "Local model files are missing. Offline mode will not download models or contact an online embedding provider; affected comparisons degrade to lexical retrieval.";
+    } else if (readiness?.last_test_status === "failed") {
+      badgeStatus = "warn";
+      badgeLabel = "Offline · Last Test Failed";
+      readinessSummary = (readiness?.detail || "The last offline embedding test failed. Retry the saved configuration test.") + lastTestTime;
     } else if (loadVerified === true || readiness?.ready === true) {
       badgeStatus = "success";
-      badgeLabel = "Offline · Local Model Ready";
+      badgeLabel = "Offline · Last Test Passed";
       readinessSummary =
-        readiness?.detail ||
-        "Local model files are present and verified for offline-only embedding execution.";
+        (readiness?.detail || "The last explicit test passed for this offline configuration. Current availability is not checked automatically.") + lastTestTime;
     } else if (filesAvail === true) {
       badgeStatus = "info";
       badgeLabel = "Offline · Files Present (Loading Unverified)";
@@ -473,11 +489,16 @@ export function deriveSemanticReadinessView(params: {
       "Required online embedding credentials are not configured. Runs continue independent processing using lexical retrieval.";
     credentialSummary =
       "Online embedding credentials are not configured (secret values are never displayed).";
+  } else if (credConfigured === true && readiness?.last_test_status === "failed") {
+    badgeStatus = "warn";
+    badgeLabel = "Online · Last Test Failed";
+    readinessSummary = (readiness?.detail || "The last embedding test failed. Retry the saved configuration test.") + lastTestTime;
+    credentialSummary = "Online embedding credentials are configured (secret values are never returned or rendered).";
   } else if (credConfigured === true && (credVerified === true || readiness?.ready === true)) {
     badgeStatus = "success";
-    badgeLabel = "Online · Verified Ready";
+    badgeLabel = "Online · Last Test Passed";
     readinessSummary =
-      readiness?.detail || "Online embedding credentials are configured and provider readiness is verified.";
+      (readiness?.detail || "The last explicit test passed for this configuration. Current availability is not checked automatically.") + lastTestTime;
     credentialSummary =
       "Online embedding credentials are configured (secret values are never returned or rendered).";
   } else if (credConfigured === true) {

@@ -1138,6 +1138,29 @@ describe("Pipeline Settings Dialog & Feature Suite", () => {
       expect(configuredUnverified.credentialSummary).toContain("configured");
       expect(JSON.stringify(configuredUnverified)).not.toContain("super-secret-token-123");
 
+      const passedReceipt = {
+        backend: "google_gemini", model: "gemini-embedding-001", dimension: 768,
+        credential_configured: true, credential_verified: true, last_test_status: "passed",
+        last_test_at: "2026-12-30T12:00:00Z",
+      };
+      const lastTestPassed = deriveSemanticReadinessView({
+        values: base, serverData: { embedding_readiness: passedReceipt }, capabilities,
+      });
+      expect(lastTestPassed.badgeStatus).toBe("success");
+      expect(lastTestPassed.badgeLabel).toBe("Online · Last Test Passed");
+      expect(lastTestPassed.readinessSummary).toContain("Current availability is not checked automatically");
+      expect(lastTestPassed.readinessSummary).toContain("Last tested:");
+      const lastTestFailed = deriveSemanticReadinessView({
+        values: base, serverData: { embedding_readiness: { ...passedReceipt, credential_verified: false, last_test_status: "failed" } }, capabilities,
+      });
+      expect(lastTestFailed.badgeStatus).toBe("warn");
+      expect(lastTestFailed.badgeLabel).toBe("Online · Last Test Failed");
+      const mismatchedDraft = deriveSemanticReadinessView({
+        values: { ...base, [SEMANTIC_ALIGNMENT_MODEL_KEY]: "different-model" },
+        serverData: { embedding_readiness: passedReceipt }, capabilities,
+      });
+      expect(mismatchedDraft.badgeStatus).not.toBe("success");
+
       const missingCred = deriveSemanticReadinessView({
         values: base,
         serverData: {

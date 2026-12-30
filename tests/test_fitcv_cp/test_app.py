@@ -21955,10 +21955,182 @@ def test_embedding_configuration_credential_and_probe_are_secret_safe(monkeypatc
     assert verified.status_code == 200 and verified.json()["data"]["verified"]
     assert calls == [("FitCV embedding configuration test.", "google_gemini")]
     assert secret not in verified.text and "embedding" not in verified.json()["data"]
+    # Reload both the resource and the application against the same SQLite DB.
+    readiness = client.get("/settings/pipeline").json()["data"]["embedding_readiness"]
+    assert readiness["credential_verified"] is True
+    assert readiness["last_test_status"] == "passed" and readiness["last_test_at"]
+    assert "Current availability is not checked automatically" in readiness["detail"]
+    reopened = TestClient(create_app(redis_url="redis://localhost:6379/0"))
+    reloaded = reopened.get("/settings/pipeline").json()["data"]["embedding_readiness"]
+    assert reloaded == readiness
+    assert len(calls) == 1
+    import hashlib
+    digest = hashlib.sha256(secret.encode()).hexdigest()
+    from fitcv_cp.embedding_verification import load_embedding_verification
+
+    receipt = load_embedding_verification()
+    assert receipt["verified"] is True and receipt["credential_revision"]
+    assert secret not in json.dumps(receipt) and digest not in json.dumps(receipt)
+    assert receipt["credential_revision"] not in json.dumps(readiness)
+    assert digest not in json.dumps(readiness)
+    # Changing unrelated settings does not require another provider request.
+    patch = client.patch("/settings/pipeline", json={"changes": {"pipeline.final_top_n": 5}})
+    assert patch.status_code == 200 and patch.json()["data"]["embedding_readiness"] == readiness
+    assert len(calls) == 1
     monkeypatch.setattr(embedding_configuration, "generate_embedding_with_metadata", lambda *_: {"available": True, "embedding": [0.2]})
     assert not client.post(root + "/actions/test").json()["data"]["verified"]
+    failed = client.get("/settings/pipeline").json()["data"]["embedding_readiness"]
+    assert failed["last_test_status"] == "failed"
+    assert not failed["credential_verified"]
     assert client.delete(root + "/credential").status_code == 200
     assert not store
     assert not client.get("/settings/pipeline").json()["data"]["embedding_readiness"]["credential_configured"]
     assert not client.post(root + "/actions/test").json()["data"]["verified"]
     assert resolve_gemini_embedding_credential() == ("backend-test-only", "environment")
+
+
+def test_embedding_verification_invalidates_relevant_changes_and_credentials(monkeypatch) -> None:
+    from fitcv.embedding_credentials import EMBEDDING_CREDENTIAL_ID
+    from fitcv_cp import local_credentials, embedding_configuration
+    from fitcv_cp import semantic_embedding_readiness
+
+    store = {}
+    monkeypatch.setattr(local_credentials, "get_credential", lambda account: store.get(account, ""))
+    monkeypatch.setattr(local_credentials, "set_credential", lambda account, secret: store.update({account: secret}))
+    monkeypatch.setattr(local_credentials, "delete_credential", lambda account: store.pop(account, None))
+    monkeypatch.setattr(semantic_embedding_readiness, "_local_model_files_available", lambda _: True)
+    calls = []
+
+    def probe(text, config):
+        alignment = config["evidence_retrieval"]["semantic_alignment"]
+        calls.append(alignment["embedding_backend"])
+        return {"available": True, "embedding": [0.1] * alignment["embedding_dimension"]}
+
+    monkeypatch.setattr(embedding_configuration, "generate_embedding_with_metadata", probe)
+    client = TestClient(_app())
+    root = "/settings/embedding"
+    prefix = "evidence_retrieval.semantic_alignment."
+    online = {prefix + "enabled": True, prefix + "embedding_backend": "google_gemini",
+              prefix + "model": "gemini-embedding-001", prefix + "embedding_dimension": 768}
+    offline = {prefix + "embedding_backend": "sentence_transformers",
+               prefix + "model": "sentence-transformers/paraphrase-multilingual-MiniLM-L12-v2",
+               prefix + "embedding_dimension": 384}
+
+    def state():
+        return client.get("/settings/pipeline").json()["data"]["embedding_readiness"]
+
+    def patch(changes):
+        response = client.patch("/settings/pipeline", json={"changes": changes})
+        assert response.status_code == 200, response.text
+        return response.json()["data"]["embedding_readiness"]
+
+    def verify():
+        response = client.post(root + "/actions/test")
+        assert response.status_code == 200 and response.json()["data"]["verified"], response.text
+
+    patch(online)
+    assert client.put(root + "/credential", json={"api_key": "test-key-one"}).status_code == 200
+    verify()
+    assert state()["credential_verified"] is True
+    assert patch(online)["credential_verified"] is True  # no-op does not discard the receipt
+
+    # A new raw credential supplied outside the app must not inherit the receipt.
+    store[EMBEDDING_CREDENTIAL_ID] = "out-of-band-key"
+    assert not state()["credential_verified"]
+    assert state()["last_test_status"] is None
+    assert len(calls) == 1
+
+    # A save, even of the same key, creates a new revision and invalidates prior verification.
+    assert client.put(root + "/credential", json={"api_key": "test-key-two"}).status_code == 200
+    verify()
+    assert state()["credential_verified"] is True
+    assert client.put(root + "/credential", json={"api_key": "test-key-two"}).status_code == 200
+    assert not state()["credential_verified"]
+    verify()
+    assert state()["credential_verified"] is True
+
+    # A relevant saved change is invalidation, not a cache miss that resurrects on switching back.
+    assert patch(offline)["last_test_status"] is None
+    verify()
+    assert state()["model_loading_verified"] is True
+    assert state()["last_test_status"] == "passed"
+    assert patch(online)["last_test_status"] is None
+    assert not state()["credential_verified"]
+    verify()
+    assert patch({prefix + "enabled": False})["last_test_status"] is None
+    assert patch({prefix + "enabled": True})["last_test_status"] is None
+    assert calls == ["google_gemini", "google_gemini", "google_gemini", "sentence_transformers", "google_gemini"]
+
+    # A configuration change during an explicit probe cannot publish a stale pass.
+    from fitcv_cp.settings_store import mutate_settings_atomically
+
+    def stale_probe(text, config):
+        mutate_settings_atomically(changes={prefix + "enabled": False}, updated_by="test")
+        mutate_settings_atomically(changes={prefix + "enabled": True}, updated_by="test")
+        return {"available": True, "embedding": [0.1] * 768}
+
+    monkeypatch.setattr(embedding_configuration, "generate_embedding_with_metadata", stale_probe)
+    stale = client.post(root + "/actions/test")
+    assert stale.status_code == 200 and not stale.json()["data"]["verified"]
+    assert "changed during the test" in stale.json()["data"]["detail"]
+    assert state()["last_test_status"] is None
+
+    # A newer explicit test supersedes an older request without holding a lock during the probe.
+    from fitcv_cp.embedding_verification import begin_embedding_verification
+
+    def superseded_probe(text, config):
+        begin_embedding_verification()
+        return {"available": True, "embedding": [0.1] * 768}
+
+    monkeypatch.setattr(embedding_configuration, "generate_embedding_with_metadata", superseded_probe)
+    stale = client.post(root + "/actions/test")
+    assert stale.status_code == 200 and not stale.json()["data"]["verified"]
+    assert "newer test started" in stale.json()["data"]["detail"]
+    assert state()["last_test_status"] is None
+
+    # Changing the protected secret during a probe is detected without exposing it.
+    def changed_key_probe(text, config):
+        store[EMBEDDING_CREDENTIAL_ID] = "changed-during-test"
+        return {"available": True, "embedding": [0.1] * 768}
+
+    monkeypatch.setattr(embedding_configuration, "generate_embedding_with_metadata", changed_key_probe)
+    stale = client.post(root + "/actions/test")
+    assert stale.status_code == 200 and not stale.json()["data"]["verified"]
+    assert "credential changed during the test" in stale.json()["data"]["detail"]
+    assert not state()["credential_verified"]
+
+
+def test_embedding_optional_binding_failure_does_not_block_credential_storage(monkeypatch) -> None:
+    from fitcv.embedding_credentials import EMBEDDING_CREDENTIAL_ID
+    from fitcv_cp import local_credentials, embedding_configuration
+
+    store = {}
+    monkeypatch.setattr(local_credentials, "get_credential", lambda account: store.get(account, ""))
+
+    def set_key(account, secret):
+        if account != EMBEDDING_CREDENTIAL_ID:
+            raise OSError("Optional metadata unavailable")
+        store[account] = secret
+
+    def delete_key(account):
+        if account != EMBEDDING_CREDENTIAL_ID:
+            raise OSError("Optional metadata unavailable")
+        store.pop(account, None)
+
+    monkeypatch.setattr(local_credentials, "set_credential", set_key)
+    monkeypatch.setattr(local_credentials, "delete_credential", delete_key)
+    calls = []
+    monkeypatch.setattr(embedding_configuration, "generate_embedding_with_metadata",
+                        lambda *_: calls.append(1) or {"available": True, "embedding": [0.1] * 768})
+    client = TestClient(_app())
+    root = "/settings/embedding"
+    assert client.put(root + "/credential", json={"api_key": "test-key"}).status_code == 200
+    assert store == {EMBEDDING_CREDENTIAL_ID: "test-key"}
+    result = client.post(root + "/actions/test")
+    assert result.status_code == 200 and result.json()["data"]["verified"] is False
+    assert "credential verification" in result.json()["data"]["detail"]
+    assert not calls  # no unnecessary probe when it cannot be saved safely
+    readiness = client.get("/settings/pipeline").json()["data"]["embedding_readiness"]
+    assert readiness["credential_configured"] and not readiness["credential_verified"]
+    assert client.delete(root + "/credential").status_code == 200
+    assert not store
