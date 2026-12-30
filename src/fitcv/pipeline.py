@@ -175,6 +175,7 @@ from fitcv.enrich import (
     lookup_reusable_structured_jobs,
 )
 from fitcv.evidence import (
+    _semantic_alignment_settings,
     _semantic_runtime_state,
     build_evidence_projection,
     retrieve_evidence_bundle,
@@ -3613,6 +3614,12 @@ def _build_single_direct_cv_generation_input(
                     ],
                     "selected_evidence_count": len(selected_evidence),
                     "diagnostic_code": "optional_evidence_retrieval_failed",
+                    "semantic_alignment": {
+                        "requested_enabled": bool(_semantic_alignment_settings(config).get("enabled")),
+                        "enabled": False,
+                        "disabled_reason": "optional_evidence_retrieval_failed",
+                        "refreshable_degradation": True,
+                    },
                 },
             }
         selected_evidence = [
@@ -3637,6 +3644,8 @@ def _build_single_direct_cv_generation_input(
         return None, {"job": job, "code": str(exc) or "ranking_handoff_invalid"}
     evidence = selected_evidence
     selection_summary = dict(evidence_bundle.get("evidence_selection_summary") or {})
+    if isinstance(evidence_bundle.get("semantic_alignment"), dict):
+        selection_summary["semantic_alignment"] = dict(evidence_bundle["semantic_alignment"])
     if handoff_restored_evidence_ids or conflict_ids:
         final_ids = [str(item["evidence_id"]).strip() for item in evidence]
         selection_summary["selected_evidence_ids"] = final_ids
@@ -7439,6 +7448,9 @@ def run_pipeline(
                 selected_evidence=list(generation_state.get("evidence_used") or []),
                 gap_summary=dict(generation_state.get("gap") or {}),
             )
+            semantic_alignment = dict(generation_state.get("evidence_selection_summary") or {}).get("semantic_alignment")
+            if isinstance(semantic_alignment, dict) and semantic_alignment:
+                generation_result["semantic_retrieval"] = semantic_alignment
             render_acceptance = dict(generation_result.get("render_acceptance") or {})
             pdf_path = str(render_acceptance.get("artifact_pdf_path") or "").strip()
             from fitcv.cv_workflow.runtime import read_optional_pdf_artifact

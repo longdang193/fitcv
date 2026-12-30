@@ -1320,6 +1320,7 @@ def _execute_requirement_aware_shortlist_stage(
         "historical_coverage_by_job": historical_coverage_by_job,
         "reassessment_callback_supported": reassess_fn is not None,
         "assessment_scope": "job_and_occurrence",
+        "semantic_alignment_requested": bool(_semantic_alignment_settings(config).get("enabled")),
         "job_vector_retrieval_performed": False,
         "semantic_evidence_embedding_counts": {
             side: {kind: int(semantic_runtime_state.get(f"{side}_embedding_{kind}_count") or 0)
@@ -1354,7 +1355,7 @@ def _execute_requirement_aware_shortlist_stage(
         if decision["degraded_selection"]["fallback_used"]:
             reporter.emit(
                 "shortlist_degraded_selection", "warning",
-                "Shortlisting used profile relevance fallback because semantic retrieval or core coverage was incomplete",
+                "Shortlisting used profile relevance fallback because core proof coverage was incomplete",
                 decision["degraded_selection"],
             )
         reporter.emit("layer3_shortlist", "info", f"Requirement-aware shortlist: {len(admitted)} admitted")  # type: ignore[union-attr]

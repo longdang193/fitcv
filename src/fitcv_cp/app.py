@@ -6433,13 +6433,18 @@ def _timeline_stage_summary_message(
         if audit_rows is not None:
             details.append(f"{audit_rows} audit rows")
         if details:
-            return _format_message(
+            message = _format_message(
                 "Shortlist complete",
                 [
                     ("shortlisted", shortlisted),
                     ("audit rows", audit_rows),
                 ],
             )
+            if decision.get("job_vector_retrieval_performed") is False:
+                semantic = decision.get("semantic_retrieval") or {}
+                scope = "deterministic proof only; embeddings disabled" if semantic.get("requested_enabled") is False else "deterministic proof only; embeddings deferred to CV retrieval"
+                message += f" ({scope})"
+            return message
     if event.stage == "layer3_ranking":
         ranked = outputs.get("ranked_jobs")
         ranking_concurrency = _resolve_concurrency_value(
@@ -6578,6 +6583,27 @@ def _timeline_stage_summary_message(
             details.append(f"{reused_cv_generation} reused")
         if fresh_cv_generation is not None:
             details.append(f"{fresh_cv_generation} fresh")
+        semantic = decision.get("semantic_retrieval")
+        if isinstance(semantic, dict) and semantic.get("jobs_total"):
+            semantic_jobs = semantic.get("semantic_jobs", 0)
+            total = semantic["jobs_total"]
+            details.append(f"semantic retrieval used in {semantic_jobs}/{total} jobs")
+            for key, label in (
+                ("fallback_jobs", "lexical fallback"),
+                ("disabled_jobs", "embeddings disabled"),
+                ("unavailable_jobs", "semantic comparisons unavailable"),
+                ("unobserved_jobs", "retrieval unobserved"),
+                ("historical_only_jobs", "historical retrieval only"),
+            ):
+                if semantic.get(key):
+                    details.append(f"{semantic[key]} {label}")
+            counts = semantic.get("embedding_counts")
+            if isinstance(counts, dict):
+                candidate = counts.get("candidate_evidence") or {}
+                job_context = counts.get("job_context") or {}
+                fresh = int(candidate.get("fresh") or 0) + int(job_context.get("fresh") or 0)
+                reused = int(candidate.get("reused") or 0) + int(job_context.get("reused") or 0)
+                details.append(f"{fresh} fresh vectors, {reused} cache lookups")
         if details:
             return f"CV generation complete: {', '.join(details)}"
     return event.message
