@@ -46,9 +46,13 @@ MINIMUM_RELOCATION_HEADROOM_BYTES = 512 * 1024 * 1024
 BACKUP_FORMAT = "fitcv-backup.v1"
 DATA_LAYOUT_VERSION = 1
 PENDING_OPERATION_VERSION = 1
-MAX_BACKUP_ARCHIVE_BYTES = 4 * 1024 * 1024 * 1024
-MAX_BACKUP_EXTRACTED_BYTES = 8 * 1024 * 1024 * 1024
-MAX_BACKUP_MEMBER_BYTES = 2 * 1024 * 1024 * 1024
+# ZIP64 permits backups of large local databases without holding them in RAM.
+MAX_BACKUP_ARCHIVE_BYTES = 16 * 1024**3
+MAX_BACKUP_EXTRACTED_BYTES = 32 * 1024**3
+MAX_BACKUP_MEMBER_BYTES = 16 * 1024**3
+MAX_BACKUP_MANIFEST_BYTES = 16 * 1024**2
+MAX_BACKUP_MEMBERS = 100_000
+BACKUP_CHUNK_BYTES = 1024**2
 
 
 class BootstrapError(RuntimeError):
@@ -269,6 +273,45 @@ def validate_data_root_destination(
     if shutil.disk_usage(resolved).free < required:
         raise ValueError("FitCV Local destination has insufficient free space")
     return resolved
+
+
+
+def validate_workspace_target(
+    destination: Path,
+    *,
+    source_root: Path,
+    operation: str,
+    required_bytes: int = 0,
+) -> Path:
+    """Check a cold storage target without creating it or touching its files."""
+    if operation not in {"relocate", "import"}:
+        raise ValueError("Unsupported workspace operation")
+    if not destination.is_absolute():
+        raise ValueError("FitCV destination must be an absolute path")
+    target = destination.resolve()
+    source = source_root.resolve()
+    if target == source or target in source.parents or source in target.parents:
+        raise ValueError("Destination must be separate from the current workspace")
+    if str(target).startswith("\\\\"):
+        raise ValueError("FitCV destination cannot use a network path")
+    if os.name == "nt":
+        import ctypes
+
+        if ctypes.windll.kernel32.GetDriveTypeW(f"{target.drive}\\") in {0, 1, 2, 4, 5}:
+            raise ValueError("FitCV destination must use a local fixed drive")
+    if destination.is_symlink() or target.exists():
+        if operation == "import":
+            raise ValueError("Restore destination must not already exist")
+        if destination.is_symlink() or not target.is_dir() or any(target.iterdir()):
+            raise ValueError("Relocation destination must be an empty folder")
+    parent = target
+    while not parent.exists() and parent != parent.parent:
+        parent = parent.parent
+    if not parent.is_dir():
+        raise ValueError("Destination parent is not a directory")
+    if shutil.disk_usage(parent).free < max(0, required_bytes):
+        raise ValueError("FitCV destination has insufficient free space")
+    return target
 
 
 def _paths(bootstrap_path: Path, data_root: Path) -> LocalStoragePaths:
@@ -592,12 +635,50 @@ def migrate_packaged_local_integration_state(paths: LocalStoragePaths) -> dict[s
             )
         raise
 
-def _sha256(path: Path) -> str:
+def _copy_backup_member(source: Any, target: Any, *, limit: int, relative: str) -> tuple[int, str]:
+    """Copy and hash the same byte stream, enforcing the limit as bytes arrive."""
     digest = hashlib.sha256()
-    with path.open("rb") as handle:
-        for chunk in iter(lambda: handle.read(1024 * 1024), b""):
-            digest.update(chunk)
-    return digest.hexdigest()
+    size = 0
+    while chunk := source.read(BACKUP_CHUNK_BYTES):
+        size += len(chunk)
+        if size > limit:
+            raise ValueError(f"Backup size limit exceeded: {relative}")
+        digest.update(chunk)
+        target.write(chunk)
+    return size, digest.hexdigest()
+
+
+def _validate_backup_path(relative: str) -> None:
+    parts = relative.split("/")
+    reserved = {"CON", "PRN", "AUX", "NUL"}
+    reserved.update(f"{prefix}{number}" for prefix in ("COM", "LPT") for number in "123456789Ã‚Â¹Ã‚Â²Ã‚Â³")
+    if any(
+        not part or part in {".", ".."} or part.endswith((".", " "))
+        or any(ord(char) < 32 or char in '<>:"\\|?*' for char in part)
+        or part.split(".")[0].upper() in reserved
+        for part in parts
+    ):
+        raise ValueError(f"Backup contains unsafe path: {relative}")
+    if relative not in {
+        "manifest.json", "fitcv.sqlite3", "candidate_profile.yaml",
+        "config/local_controller_overlay.yaml",
+    } and not (parts[0] == "artifacts" and len(parts) >= 3):
+        raise ValueError(f"Backup contains unsupported path: {relative}")
+
+
+def _register_backup_path(relative: str, paths: dict[str, tuple[str, bool]]) -> None:
+    """Reject duplicate names including collisions at the directory level."""
+    _validate_backup_path(relative)
+    parts = relative.split("/")
+    for index in range(1, len(parts) + 1):
+        name = "/".join(parts[:index])
+        is_file = index == len(parts)
+        key = name.casefold()
+        previous = paths.get(key)
+        if previous is not None and (is_file or previous != (name, False)):
+            raise ValueError(f"Backup contains duplicate entry or path collision: {relative}")
+        paths[key] = (name, is_file)
+
 
 def _sqlite_schema_version(path: Path) -> int:
     with closing(sqlite3.connect(path)) as connection:
@@ -612,14 +693,17 @@ def _check_sqlite_integrity(path: Path) -> None:
     if result.lower() != "ok":
         raise ValueError(f"SQLite integrity check failed: {result}")
 
-def inspect_local_storage(paths: LocalStoragePaths) -> dict[str, Any]:
+def inspect_local_storage(paths: LocalStoragePaths, *, check_integrity: bool = True) -> dict[str, Any]:
     integrity = "missing"
     schema_version = 0
     if paths.sqlite_path.exists():
         try:
-            _check_sqlite_integrity(paths.sqlite_path)
-            integrity = "ok"
             schema_version = _sqlite_schema_version(paths.sqlite_path)
+            if check_integrity:
+                _check_sqlite_integrity(paths.sqlite_path)
+                integrity = "ok"
+            else:
+                integrity = "not_checked"
         except (OSError, sqlite3.Error, ValueError) as exc:
             integrity = f"error:{type(exc).__name__}"
     backups = list(paths.backups_path.glob("*.fitcv.zip")) if paths.backups_path.exists() else []
@@ -644,6 +728,8 @@ def create_backup_archive(
     app_version: str,
     completed_run_ids: set[str] | None = None,
 ) -> Path:
+    if not paths.sqlite_path.is_file():
+        raise FileNotFoundError(f"FitCV Local database does not exist: {paths.sqlite_path}")
     destination.parent.mkdir(parents=True, exist_ok=True)
     completed_ids = {str(run_id) for run_id in completed_run_ids or set()}
     with tempfile.TemporaryDirectory(dir=paths.temporary_path if paths.temporary_path.exists() else None) as raw:
@@ -661,35 +747,72 @@ def create_backup_archive(
             if source_path.exists():
                 included.append((relative, source_path))
         for run_id in sorted(completed_ids):
+            if "/" in run_id:
+                raise ValueError("Backup run ID must be a single path component")
+            _validate_backup_path(f"artifacts/{run_id}/file")
             run_root = paths.artifacts_path / run_id
+            if run_root.is_symlink() or not run_root.resolve().is_relative_to(paths.artifacts_path.resolve()):
+                raise ValueError(f"Backup run directory is unsafe: {run_id}")
             if run_root.is_dir():
-                included.extend(
-                    (
-                        f"artifacts/{run_id}/{file.relative_to(run_root).as_posix()}",
-                        file,
-                    )
-                    for file in sorted(run_root.rglob("*"))
-                    if file.is_file()
-                )
-        files = [
-            {"path": relative, "size": source_path.stat().st_size, "sha256": _sha256(source_path)}
-            for relative, source_path in included
-        ]
-        manifest = {
-            "format": BACKUP_FORMAT,
-            "app_version": str(app_version),
-            "data_layout_version": DATA_LAYOUT_VERSION,
-            "db_schema_version": _sqlite_schema_version(staged_db),
-            "created_at": datetime.now(timezone.utc).isoformat(),
-            "included_paths": [entry["path"] for entry in files],
-            "files": files,
-        }
-        temporary = destination.with_suffix(destination.suffix + ".tmp")
+                resolved_root = run_root.resolve()
+                for file in sorted(run_root.rglob("*")):
+                    if file.is_symlink() or not file.resolve().is_relative_to(resolved_root):
+                        raise ValueError(f"Backup artifact path is unsafe: {file.relative_to(run_root)}")
+                    if file.is_file():
+                        included.append((
+                            f"artifacts/{run_id}/{file.relative_to(run_root).as_posix()}",
+                            file,
+                        ))
+        if staged_db.stat().st_size == 0:
+            raise ValueError("Backup database is empty")
+        _check_sqlite_integrity(staged_db)
+        if len(included) + 1 > MAX_BACKUP_MEMBERS:
+            raise ValueError("Backup contains too many members")
+        registry: dict[str, tuple[str, bool]] = {}
+        _register_backup_path("manifest.json", registry)
+        for relative, _ in included:
+            _register_backup_path(relative, registry)
+        temporary_fd, temporary_name = tempfile.mkstemp(
+            prefix=f".{destination.name}.", suffix=".tmp", dir=destination.parent,
+        )
+        os.close(temporary_fd)
+        temporary = Path(temporary_name)
         try:
+            files = []
+            total = 0
             with zipfile.ZipFile(temporary, "w", compression=zipfile.ZIP_DEFLATED) as bundle:
-                bundle.writestr("manifest.json", json.dumps(manifest, indent=2) + "\n")
                 for relative, source_path in included:
-                    bundle.write(source_path, relative)
+                    if source_path.is_symlink() or source_path.stat().st_size > MAX_BACKUP_MEMBER_BYTES:
+                        raise ValueError(f"Backup member is unsafe or exceeds size limit: {relative}")
+                    # Writing through a ZIP64 stream avoids relying on the source's
+                    # earlier stat and hashes exactly what was archived.
+                    with source_path.open("rb") as source, bundle.open(
+                        relative, "w", force_zip64=True
+                    ) as target:
+                        size, checksum = _copy_backup_member(
+                            source, target,
+                            limit=min(MAX_BACKUP_MEMBER_BYTES, MAX_BACKUP_EXTRACTED_BYTES - total),
+                            relative=relative,
+                        )
+                    files.append({"path": relative, "size": size, "sha256": checksum})
+                    total += size
+                manifest = {
+                    "format": BACKUP_FORMAT,
+                    "app_version": str(app_version),
+                    "data_layout_version": DATA_LAYOUT_VERSION,
+                    "db_schema_version": _sqlite_schema_version(staged_db),
+                    "created_at": datetime.now(timezone.utc).isoformat(),
+                    "included_paths": [entry["path"] for entry in files],
+                    "files": files,
+                }
+                encoded_manifest = (json.dumps(manifest, indent=2) + "\n").encode("utf-8")
+                if len(encoded_manifest) > min(MAX_BACKUP_MANIFEST_BYTES, MAX_BACKUP_MEMBER_BYTES):
+                    raise ValueError("Backup manifest exceeds size limit")
+                if total + len(encoded_manifest) > MAX_BACKUP_EXTRACTED_BYTES:
+                    raise ValueError("Backup extracted content exceeds size limit")
+                bundle.writestr("manifest.json", encoded_manifest)
+            if temporary.stat().st_size > MAX_BACKUP_ARCHIVE_BYTES:
+                raise ValueError("Backup archive exceeds size limit")
             os.replace(temporary, destination)
         finally:
             temporary.unlink(missing_ok=True)
@@ -737,26 +860,28 @@ def local_storage_paths(bootstrap_path: Path, data_root: Path) -> LocalStoragePa
 
 def _validated_backup_members(bundle: zipfile.ZipFile) -> tuple[dict[str, Any], dict[str, zipfile.ZipInfo]]:
     members: dict[str, zipfile.ZipInfo] = {}
+    registry: dict[str, tuple[str, bool]] = {}
     total_size = 0
+    if len(bundle.infolist()) > MAX_BACKUP_MEMBERS:
+        raise ValueError("Backup contains too many members")
     for info in bundle.infolist():
-        normalized = info.filename.replace("\\", "/")
-        path = PurePosixPath(normalized)
-        key = normalized.casefold()
-        if path.is_absolute() or ".." in path.parts or not path.parts or ":" in path.parts[0]:
-            raise ValueError(f"Backup contains unsafe path: {info.filename}")
-        if key in members:
-            raise ValueError(f"Backup contains duplicate entry: {info.filename}")
-        if stat.S_IFMT(info.external_attr >> 16) == stat.S_IFLNK:
-            raise ValueError(f"Backup contains symlink: {info.filename}")
-        if info.file_size > MAX_BACKUP_MEMBER_BYTES:
+        _register_backup_path(info.orig_filename, registry)
+        if info.orig_filename != info.filename:
+            raise ValueError(f"Backup contains unsafe path: {info.orig_filename}")
+        mode = stat.S_IFMT(info.external_attr >> 16)
+        if mode not in {0, stat.S_IFREG}:
+            raise ValueError(f"Backup contains unsupported member type: {info.filename}")
+        if info.file_size < 0 or info.file_size > MAX_BACKUP_MEMBER_BYTES:
             raise ValueError(f"Backup member exceeds size limit: {info.filename}")
         total_size += info.file_size
         if total_size > MAX_BACKUP_EXTRACTED_BYTES:
             raise ValueError("Backup extracted content exceeds size limit")
-        members[key] = info
+        members[info.filename] = info
     manifest_info = members.get("manifest.json")
     if manifest_info is None:
         raise ValueError("Backup manifest is missing")
+    if manifest_info.file_size > MAX_BACKUP_MANIFEST_BYTES:
+        raise ValueError("Backup manifest exceeds size limit")
     try:
         manifest = json.loads(bundle.read(manifest_info))
     except (UnicodeError, json.JSONDecodeError) as exc:
@@ -775,14 +900,16 @@ def restore_backup_archive(
 ) -> LocalStoragePaths:
     if archive.stat().st_size > MAX_BACKUP_ARCHIVE_BYTES:
         raise ValueError("Backup archive exceeds size limit")
-    if destination.exists():
+    if destination.exists() or destination.is_symlink():
         raise ValueError("Restore destination must not already exist")
     destination.parent.mkdir(parents=True, exist_ok=True)
     staging = Path(tempfile.mkdtemp(prefix="fitcv-restore-", dir=destination.parent))
     try:
         with zipfile.ZipFile(archive) as bundle:
             manifest, members = _validated_backup_members(bundle)
-            schema_version = int(manifest.get("db_schema_version") or 0)
+            schema_version = manifest.get("db_schema_version")
+            if type(schema_version) is not int or schema_version < 0:
+                raise ValueError("Backup database schema version is malformed")
             if current_db_schema_version is not None and schema_version > current_db_schema_version:
                 raise ValueError("Backup database schema is newer than this FitCV version")
             declared = manifest.get("files")
@@ -792,26 +919,47 @@ def restore_backup_archive(
             for entry in declared:
                 if not isinstance(entry, dict):
                     raise ValueError("Backup manifest file entry is malformed")
-                relative = str(entry.get("path") or "")
-                info = members.get(relative.casefold())
+                relative = entry.get("path")
+                if not isinstance(relative, str):
+                    raise ValueError("Backup manifest file path is malformed")
+                _validate_backup_path(relative)
+                if relative in expected_names:
+                    raise ValueError(f"Backup manifest contains duplicate entry: {relative}")
+                info = members.get(relative)
                 if info is None:
                     raise ValueError(f"Backup member is missing: {relative}")
-                payload = bundle.read(info)
-                if len(payload) != int(entry.get("size") or -1):
+                expected_size = entry.get("size")
+                if type(expected_size) is not int or expected_size < 0 or info.file_size != expected_size:
                     raise ValueError(f"Backup size mismatch: {relative}")
-                if hashlib.sha256(payload).hexdigest() != str(entry.get("sha256") or ""):
-                    raise ValueError(f"Backup checksum mismatch: {relative}")
+                checksum = entry.get("sha256")
+                if not isinstance(checksum, str) or len(checksum) != 64:
+                    raise ValueError(f"Backup checksum is malformed: {relative}")
                 target = staging / PurePosixPath(relative)
                 target.parent.mkdir(parents=True, exist_ok=True)
-                target.write_bytes(payload)
-                expected_names.add(relative.casefold())
+                with bundle.open(info) as source, target.open("xb") as output:
+                    size, digest = _copy_backup_member(
+                        source, output, limit=expected_size, relative=relative,
+                    )
+                if size != expected_size:
+                    raise ValueError(f"Backup size mismatch: {relative}")
+                if digest != checksum:
+                    raise ValueError(f"Backup checksum mismatch: {relative}")
+                expected_names.add(relative)
             if set(members) != expected_names:
                 raise ValueError("Backup contains undeclared files")
         restored_db = staging / "fitcv.sqlite3"
-        if not restored_db.exists():
-            raise ValueError("Backup database is missing")
-        _check_sqlite_integrity(restored_db)
-        os.replace(staging, destination)
+        if not restored_db.exists() or restored_db.stat().st_size == 0:
+            raise ValueError("Backup database is missing or empty")
+        try:
+            _check_sqlite_integrity(restored_db)
+            actual_schema_version = _sqlite_schema_version(restored_db)
+        except sqlite3.Error as exc:
+            raise ValueError("Backup database is invalid") from exc
+        if actual_schema_version != schema_version:
+            raise ValueError("Backup database schema does not match manifest")
+        if destination.exists() or destination.is_symlink():
+            raise ValueError("Restore destination must not already exist")
+        os.rename(staging, destination)
         return _paths(destination.parent / "bootstrap.json", destination)
     finally:
         if staging.exists():
@@ -824,12 +972,13 @@ def relocate_data_root(source: Path, destination: Path) -> Path:
     if destination.exists() and any(destination.iterdir()):
         raise ValueError("FitCV Local destination must be empty")
     source_size = sum(path.stat().st_size for path in source.rglob("*") if path.is_file())
-    resolved = validate_data_root_destination(
-        destination,
-        source_root=source,
-        source_size_bytes=source_size,
+    resolved = validate_workspace_target(
+        destination, source_root=source, operation="relocate",
+        required_bytes=source_size + MINIMUM_RELOCATION_HEADROOM_BYTES,
     )
-    resolved.rmdir()
+    resolved.parent.mkdir(parents=True, exist_ok=True)
+    if resolved.exists():
+        resolved.rmdir()  # only an explicitly selected empty directory
     staging = Path(tempfile.mkdtemp(prefix="fitcv-relocate-", dir=resolved.parent))
     excluded_names = {
         ".fitcv-local-runtime.json",
@@ -859,7 +1008,9 @@ def relocate_data_root(source: Path, destination: Path) -> Path:
         ) as target_connection:
             source_connection.backup(target_connection)
         _check_sqlite_integrity(target_db)
-        os.replace(staging, resolved)
+        if resolved.exists() or resolved.is_symlink():
+            raise ValueError("FitCV Local destination changed during relocation")
+        os.rename(staging, resolved)
         return resolved
     finally:
         if staging.exists():

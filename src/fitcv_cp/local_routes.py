@@ -23,6 +23,9 @@ from __future__ import annotations
 
 import json
 import io
+import hashlib
+import secrets
+from contextlib import asynccontextmanager, closing
 import os
 import platform
 import re
@@ -36,6 +39,7 @@ from urllib.parse import urlsplit
 
 import yaml
 from fastapi import APIRouter, HTTPException, Request
+from starlette.concurrency import run_in_threadpool
 from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, RedirectResponse, Response
 from fastapi.templating import Jinja2Templates
 
@@ -52,7 +56,7 @@ from fitcv.config import (
     resolve_model_routing_part,
 )
 from fitcv_cp.local_credentials import credential_is_configured, get_credential, set_credential
-from fitcv_cp import provider_registry
+from fitcv_cp import provider_registry, sqlite_store
 from fitcv_cp.local_setup import (
     TASK_PARTS,
     ProviderSetup,
@@ -64,6 +68,8 @@ from fitcv_cp.local_setup import (
 )
 from fitcv_cp.local_storage import (
     MAX_BACKUP_ARCHIVE_BYTES,
+    MINIMUM_RELOCATION_HEADROOM_BYTES,
+    _validated_backup_members,
     LocalStoragePaths,
     create_backup_archive,
     default_pending_operation_path,
@@ -72,6 +78,7 @@ from fitcv_cp.local_storage import (
     restore_backup_archive,
     sqlite_schema_version,
     validate_data_root_destination,
+    validate_workspace_target,
     write_pending_operation,
 )
 from fitcv_cp.settings_store import load_llm_configuration
@@ -120,9 +127,16 @@ def _local_paths() -> LocalStoragePaths:
 def local_data_status_resource(request: Request) -> dict[str, Any]:
     reasons = active_work_reasons(request)
     return {
-        "storage": inspect_local_storage(_local_paths()),
+        # A normal settings visit must not integrity-scan a multi-GB database.
+        "storage": inspect_local_storage(_local_paths(), check_integrity=False),
         "active_work_reasons": reasons,
-        "capabilities": {"can_backup": not reasons, "can_import": not reasons},
+        "storage_notice": getattr(request.app.state, "local_storage_notice", None),
+        "capabilities": {
+            "can_backup": not reasons,
+            "can_import": not reasons,
+            "can_relocate": not reasons,
+            "folder_picker": os.name == "nt",
+        },
     }
 
 def local_lifecycle_status_resource(request: Request) -> dict[str, Any]:
@@ -140,18 +154,25 @@ def local_lifecycle_status_resource(request: Request) -> dict[str, Any]:
 
 def active_work_reasons(request: Request) -> list[str]:
     reasons: list[str] = []
+    if getattr(request.app.state, "local_storage_operation", None):
+        reasons.append("A storage operation is in progress")
+    if getattr(request.app.state, "local_draining", False):
+        reasons.append("FitCV is stopping for a storage operation")
     executor = getattr(request.app.state, "local_job_executor", None)
     if executor is not None and executor.is_busy():
         reasons.append("Local executor has active work")
     store = getattr(request.app.state, "run_store", None)
     if store is not None:
         try:
-            active = [
-                run.run_id
-                for run in store.list_runs(limit=500, include_archived=True)
-                if str(getattr(run, "status", "")).strip().lower().removeprefix("runstatus.")
-                in ACTIVE_RUN_STATUSES
-            ]
+            if isinstance(store, ControlPlaneStore) and store.list_runs_fn in (None, sqlite_store.list_runs):
+                active = sqlite_store.list_active_run_ids(include_archived=True)
+            else:
+                active = [
+                    run.run_id
+                    for run in store.list_runs(limit=500, include_archived=True)
+                    if str(getattr(run, "status", "")).strip().lower().removeprefix("runstatus.")
+                    in ACTIVE_RUN_STATUSES
+                ]
         except Exception:
             reasons.append("Run state could not be verified")
         else:
@@ -163,6 +184,94 @@ def _require_idle(request: Request) -> None:
     reasons = active_work_reasons(request)
     if reasons:
         raise HTTPException(status_code=409, detail=reasons)
+
+@asynccontextmanager
+async def _storage_operation(request: Request, name: str):
+    """Serialize local storage operations while work is idle."""
+    _require_idle(request)
+    from fitcv_cp.local_app import LocalJobExecutor
+
+    executor = getattr(request.app.state, "local_job_executor", None)
+    reserved = isinstance(executor, LocalJobExecutor)
+    if reserved and not executor.reserve_storage():
+        raise HTTPException(status_code=409, detail="Local executor has active work")
+    request.app.state.local_storage_operation = name
+    try:
+        yield
+    finally:
+        request.app.state.local_storage_operation = None
+        # A scheduled cold operation must remain locked through shutdown.
+        if reserved and not getattr(request.app.state, "local_draining", False):
+            executor.release_storage()
+
+
+def _create_workspace_backup(request: Request) -> Path:
+    paths = _local_paths()
+    store = request.app.state.run_store
+    if isinstance(store, ControlPlaneStore) and store.list_runs_fn in (None, sqlite_store.list_runs):
+        with closing(sqlite3.connect(paths.sqlite_path.as_uri() + "?mode=ro", uri=True)) as connection:
+            completed_ids = {
+                str(row[0]) for row in connection.execute(
+                    "SELECT run_id FROM pipeline_runs WHERE backend_status = 'succeeded'"
+                )
+            }
+    else:
+        completed_ids = {
+            run.run_id
+            for run in store.list_runs(limit=500, include_archived=True)
+            if str(getattr(run, "status", "")).strip().lower().removeprefix("runstatus.") == "succeeded"
+        }
+    filename = f"fitcv-backup-{datetime.now(timezone.utc):%Y%m%d-%H%M%S-%fZ}.fitcv.zip"
+    return create_backup_archive(
+        paths,
+        paths.backups_path / filename,
+        app_version=str(getattr(request.app.state, "app_version", "0.1.0")),
+        completed_run_ids=completed_ids,
+    )
+
+
+def _backup_receipt(archive: Path) -> dict[str, Any]:
+    stat = archive.stat()
+    return {
+        "filename": archive.name,
+        "size_bytes": stat.st_size,
+        "created_at": datetime.fromtimestamp(stat.st_mtime, timezone.utc).isoformat(),
+        "download_url": f"/local/data/backups/{archive.name}",
+    }
+
+
+def _preview_restore(paths: LocalStoragePaths, archive: Path) -> dict[str, Any]:
+    # Validate the archive and database, without modifying the current root.
+    with tempfile.TemporaryDirectory(dir=paths.temporary_path) as raw:
+        restored = restore_backup_archive(
+            archive, Path(raw) / "validation",
+            current_db_schema_version=sqlite_schema_version(paths.sqlite_path),
+        )
+        with zipfile.ZipFile(archive) as bundle:
+            manifest, members = _validated_backup_members(bundle)
+        return {
+            "created_at": str(manifest.get("created_at") or ""),
+            "db_schema_version": sqlite_schema_version(restored.sqlite_path),
+            "app_version": str(manifest.get("app_version") or ""),
+            "database_size_bytes": restored.sqlite_path.stat().st_size,
+            "required_bytes": sum(info.file_size for info in members.values()) + MINIMUM_RELOCATION_HEADROOM_BYTES,
+        }
+
+
+def _drop_preview(request: Request) -> None:
+    preview = getattr(request.app.state, "local_backup_preview", None)
+    if preview:
+        Path(preview["archive"]).unlink(missing_ok=True)
+        request.app.state.local_backup_preview = None
+
+
+def _schedule_storage_operation(request: Request, fields: dict[str, Any]) -> None:
+    pending_path = default_pending_operation_path()
+    if pending_path.exists():
+        raise HTTPException(status_code=409, detail="A storage operation is already scheduled")
+    write_pending_operation(pending_path, {"source_root": str(_data_root().resolve()), **fields})
+    _signal_shutdown(request)
+
 
 def _signal_shutdown(request: Request) -> None:
     if bool(getattr(request.app.state, "local_draining", False)):
@@ -564,82 +673,161 @@ def build_local_router(templates: Jinja2Templates) -> APIRouter:
 
     @router.post("/data/backup")
     async def create_backup(request: Request) -> FileResponse:
-        _require_idle(request)
-        paths = _local_paths()
-        completed_ids = {
-            run.run_id
-            for run in request.app.state.run_store.list_runs(limit=500, include_archived=True)
-            if str(getattr(run, "status", "")).strip().lower().removeprefix("runstatus.") == "succeeded"
-        }
-        filename = f"fitcv-backup-{datetime.now(timezone.utc):%Y%m%d-%H%M%S}.fitcv.zip"
-        archive = create_backup_archive(
-            paths,
-            paths.backups_path / filename,
-            app_version=str(getattr(request.app.state, "app_version", "0.1.0")),
-            completed_run_ids=completed_ids,
-        )
-        return FileResponse(archive, filename=filename, media_type="application/zip")
+        async with _storage_operation(request, "backup"):
+            try:
+                archive = await run_in_threadpool(_create_workspace_backup, request)
+            except (OSError, ValueError, sqlite3.Error) as exc:
+                raise HTTPException(status_code=422, detail=str(exc)) from exc
+        return FileResponse(archive, filename=archive.name, media_type="application/zip")
+
+    @router.post("/data/backups")
+    async def create_backup_receipt(request: Request) -> JSONResponse:
+        async with _storage_operation(request, "backup"):
+            try:
+                archive = await run_in_threadpool(_create_workspace_backup, request)
+            except (OSError, ValueError, sqlite3.Error) as exc:
+                raise HTTPException(status_code=422, detail=str(exc)) from exc
+        return JSONResponse(_backup_receipt(archive))
+
+    @router.get("/data/backups/{filename}")
+    async def download_backup(filename: str) -> FileResponse:
+        if not re.fullmatch(r"fitcv-backup-[0-9Z-]+\.fitcv\.zip", filename):
+            raise HTTPException(status_code=404, detail="Backup not found")
+        directory = _local_paths().backups_path.resolve()
+        archive = directory / filename
+        if archive.is_symlink() or archive.resolve().parent != directory or not archive.is_file():
+            raise HTTPException(status_code=404, detail="Backup not found")
+        return FileResponse(archive, filename=filename, media_type="application/zip",
+                            headers={"Cache-Control": "no-store"})
 
     @router.post("/data/relocate", status_code=202)
     async def request_relocation(request: Request) -> JSONResponse:
         _require_idle(request)
         form = await request.form()
-        destination = Path(str(form.get("destination") or ""))
-        validate_data_root_destination(
-            destination,
-            source_root=_data_root(),
-            source_size_bytes=sum(
-                path.stat().st_size for path in _data_root().rglob("*") if path.is_file()
-            ),
-        )
-        write_pending_operation(
-            default_pending_operation_path(),
-            {"operation": "relocate", "destination": str(destination.resolve())},
-        )
-        _signal_shutdown(request)
+        async with _storage_operation(request, "relocation"):
+            try:
+                source = _data_root()
+                source_size = await run_in_threadpool(
+                    lambda: sum(path.stat().st_size for path in source.rglob("*") if path.is_file())
+                )
+                destination = validate_workspace_target(
+                    Path(str(form.get("destination") or "")), source_root=source,
+                    operation="relocate", required_bytes=source_size + MINIMUM_RELOCATION_HEADROOM_BYTES,
+                )
+            except (OSError, ValueError) as exc:
+                raise HTTPException(status_code=422, detail=str(exc)) from exc
+            _schedule_storage_operation(request, {"operation": "relocate", "destination": str(destination)})
         return JSONResponse(
-            {"restart_required": True, "destination": str(destination.resolve())},
-            status_code=202,
+            {"restart_required": True, "destination": str(destination)}, status_code=202,
         )
 
-    @router.post("/data/import", status_code=202)
-    async def request_import(request: Request) -> JSONResponse:
-        _require_idle(request)
-        form = await request.form()
-        upload = form.get("archive")
-        destination = Path(str(form.get("destination") or ""))
+    async def _upload_preview(request: Request, upload: Any) -> dict[str, Any]:
         if upload is None or not hasattr(upload, "read"):
             raise HTTPException(status_code=422, detail="Backup archive is required")
         paths = _local_paths()
-        staged_archive = paths.uploads_path / "pending-import.fitcv.zip"
+        _drop_preview(request)
+        preview_id = secrets.token_hex(16)
+        staged_archive = paths.uploads_path / f"fitcv-import-{preview_id}.fitcv.zip"
         size = 0
-        with staged_archive.open("wb") as handle:
-            while chunk := await upload.read(1024 * 1024):
-                size += len(chunk)
-                if size > MAX_BACKUP_ARCHIVE_BYTES:
-                    staged_archive.unlink(missing_ok=True)
-                    raise HTTPException(status_code=413, detail="Backup archive exceeds size limit")
-                handle.write(chunk)
+        digest = hashlib.sha256()
         try:
-            with tempfile.TemporaryDirectory(dir=paths.temporary_path) as raw:
-                restore_backup_archive(
-                    staged_archive,
-                    Path(raw) / "validation",
-                    current_db_schema_version=sqlite_schema_version(paths.sqlite_path),
-                )
-        except (OSError, ValueError, zipfile.BadZipFile) as exc:
+            with staged_archive.open("xb") as handle:
+                while chunk := await upload.read(1024 * 1024):
+                    size += len(chunk)
+                    if size > MAX_BACKUP_ARCHIVE_BYTES:
+                        raise HTTPException(status_code=413, detail="Backup archive exceeds size limit")
+                    handle.write(chunk)
+                    digest.update(chunk)
+            metadata = await run_in_threadpool(_preview_restore, paths, staged_archive)
+        except (OSError, ValueError, sqlite3.Error, zipfile.BadZipFile) as exc:
             staged_archive.unlink(missing_ok=True)
             raise HTTPException(status_code=422, detail=str(exc)) from exc
-        write_pending_operation(
-            default_pending_operation_path(),
-            {
-                "operation": "import",
-                "archive": str(staged_archive),
-                "destination": str(destination.resolve()),
-            },
+        except BaseException:
+            staged_archive.unlink(missing_ok=True)
+            raise
+        # Always use a new sibling workspace, never the active directory.
+        destination = paths.data_root.with_name(
+            f"{paths.data_root.name}-restored-{datetime.now(timezone.utc):%Y%m%d-%H%M%S}"
         )
-        _signal_shutdown(request)
-        return JSONResponse({"restart_required": True}, status_code=202)
+        preview = {
+            "preview_id": preview_id,
+            "filename": Path(str(getattr(upload, "filename", "") or "backup.fitcv.zip")).name,
+            "size_bytes": size,
+            "suggested_destination": str(destination),
+            **metadata,
+            "archive": str(staged_archive),
+            "archive_sha256": digest.hexdigest(),
+            "archive_mtime_ns": staged_archive.stat().st_mtime_ns,
+            "source_root": str(paths.data_root.resolve()),
+        }
+        request.app.state.local_backup_preview = preview
+        return preview
+
+    @router.post("/data/import/preview")
+    async def preview_import(request: Request) -> JSONResponse:
+        _require_idle(request)
+        async with request.form() as form:
+            async with _storage_operation(request, "backup validation"):
+                preview = await _upload_preview(request, form.get("archive"))
+        return JSONResponse({key: value for key, value in preview.items()
+                             if key not in {"archive", "source_root", "required_bytes", "archive_sha256", "archive_mtime_ns"}})
+
+    def _confirm_preview(request: Request, preview_id: str, destination: str) -> Path:
+        preview = getattr(request.app.state, "local_backup_preview", None)
+        if not preview or preview["preview_id"] != preview_id:
+            raise HTTPException(status_code=409, detail="Backup preview expired; select the backup again")
+        paths = _local_paths()
+        archive = Path(preview["archive"])
+        if (preview["source_root"] != str(paths.data_root.resolve())
+                or not archive.is_file() or archive.stat().st_size != preview["size_bytes"]
+                or archive.stat().st_mtime_ns != preview["archive_mtime_ns"]):
+            raise HTTPException(status_code=409, detail="Backup preview changed; select the backup again")
+        try:
+            target = validate_workspace_target(
+                Path(destination), source_root=paths.data_root,
+                operation="import", required_bytes=preview["required_bytes"],
+            )
+        except (OSError, ValueError) as exc:
+            raise HTTPException(status_code=422, detail=str(exc)) from exc
+        _schedule_storage_operation(request, {
+            "operation": "import", "archive": str(archive), "destination": str(target),
+            "required_bytes": preview["required_bytes"],
+            "archive_sha256": preview["archive_sha256"],
+        })
+        request.app.state.local_backup_preview = None  # pending startup owns the staged file.
+        return target
+
+    @router.post("/data/import/confirm", status_code=202)
+    async def confirm_import(request: Request) -> JSONResponse:
+        _require_idle(request)
+        body = await request.json()
+        if not isinstance(body, dict):
+            raise HTTPException(status_code=422, detail="Invalid restore confirmation")
+        async with _storage_operation(request, "import"):
+            destination = _confirm_preview(request, str(body.get("preview_id") or ""), str(body.get("destination") or ""))
+        return JSONResponse({"restart_required": True, "destination": str(destination)}, status_code=202)
+
+    @router.delete("/data/import/preview/{preview_id}")
+    async def discard_import_preview(request: Request, preview_id: str) -> JSONResponse:
+        preview = getattr(request.app.state, "local_backup_preview", None)
+        if preview and preview["preview_id"] == preview_id:
+            _drop_preview(request)
+        return JSONResponse({"discarded": True})
+
+    # Legacy one-step import remains compatible, but shares the safe
+    # validation and non-overwriting destination contract.
+    @router.post("/data/import", status_code=202)
+    async def request_import(request: Request) -> JSONResponse:
+        _require_idle(request)
+        async with request.form() as form:
+            async with _storage_operation(request, "import"):
+                preview = await _upload_preview(request, form.get("archive"))
+                try:
+                    destination = _confirm_preview(request, preview["preview_id"], str(form.get("destination") or ""))
+                except HTTPException:
+                    _drop_preview(request)
+                    raise
+        return JSONResponse({"restart_required": True, "destination": str(destination)}, status_code=202)
 
     @router.get("/system", response_class=HTMLResponse)
     async def local_system(request: Request):

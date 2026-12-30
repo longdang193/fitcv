@@ -27,7 +27,7 @@ import pytest
 from fastapi.testclient import TestClient
 
 from fitcv_cp.app import create_app, _resolve_frontend_dist_dir
-from fitcv_cp.backend_runtime import BackendRuntime
+from fitcv_cp.backend_runtime import BackendRuntime, get_backend_runtime, set_backend_runtime
 from fitcv_cp.local_storage import _paths, migrate_packaged_local_integration_state
 from fitcv_cp.sqlite_store import initialize_control_plane_database
 
@@ -54,19 +54,19 @@ def local_client(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
     database_path = data_root / "fitcv.sqlite3"
     profile_path = data_root / "candidate_profile.yaml"
     initialize_control_plane_database(database_path, profile_path)
-    migrate_packaged_local_integration_state(
-        _paths(tmp_path / "roaming" / "FitCV" / "bootstrap.json", data_root)
-    )
-    app = create_app(
-        redis_url="",
-        backend_runtime=BackendRuntime(
-            backend_type="sqlite",
-            sqlite_path=str(data_root / "fitcv.sqlite3"),
-        ),
-    )
-    app.state.run_store.list_runs_fn = lambda **_kwargs: []
-    with TestClient(app, base_url="http://127.0.0.1") as client:
-        yield client
+    previous_runtime = get_backend_runtime()
+    runtime = BackendRuntime(backend_type="sqlite", sqlite_path=str(database_path))
+    set_backend_runtime(runtime)
+    try:
+        migrate_packaged_local_integration_state(
+            _paths(tmp_path / "roaming" / "FitCV" / "bootstrap.json", data_root)
+        )
+        app = create_app(redis_url="", backend_runtime=runtime)
+        app.state.run_store.list_runs_fn = lambda **_kwargs: []
+        with TestClient(app, base_url="http://127.0.0.1") as client:
+            yield client
+    finally:
+        set_backend_runtime(previous_runtime)
 
 
 def test_resolve_frontend_dist_dir_frozen_and_source():

@@ -192,3 +192,9 @@ tags:
   - fast
   - ci-safe
 """
+
+def test_dev_launcher_allows_cold_storage_operation_time():
+    script = (Path(__file__).resolve().parents[2] / "start_fitcv_dev.ps1").read_text(encoding="utf-8")
+    assert '"FitCV\\pending-operation.json"' in script
+    assert '[Math]::Max($HealthTimeoutSeconds, 1800)' in script
+    assert 'FitCV stopped for a storage operation' in script

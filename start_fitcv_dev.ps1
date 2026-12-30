@@ -10,6 +10,7 @@ $frontendRoot = Join-Path $root "frontend"
 $expectedViteEntrypoint = Join-Path $frontendRoot "node_modules\vite\bin\vite.js"
 $webScript = Join-Path $root "start_web.ps1"
 $bootstrapPath = Join-Path $env:APPDATA "FitCV\bootstrap.json"
+$pendingStoragePath = Join-Path $env:APPDATA "FitCV\pending-operation.json"
 $backend = $null
 $frontend = $null
 $apiOrigin = $null
@@ -103,6 +104,15 @@ $bootstrap = if (Test-Path -LiteralPath $bootstrapPath) {
 if ($null -eq $bootstrap -or [string]::IsNullOrWhiteSpace([string]$bootstrap.data_root)) {
     throw "FitCV Local bootstrap missing or invalid: $bootstrapPath"
 }
+# Cold storage operations may copy and verify multi-gigabyte SQLite files
+# before the API can serve /healthz. The normal startup deadline is too short.
+if (Test-Path -LiteralPath $pendingStoragePath) {
+    $pending = Get-Content -LiteralPath $pendingStoragePath -Raw | ConvertFrom-Json
+    if ($pending.operation -in @("relocate", "import")) {
+        $HealthTimeoutSeconds = [Math]::Max($HealthTimeoutSeconds, 1800)
+        Write-Host "Applying pending FitCV storage operation; startup may take several minutes."
+    }
+}
 $env:FITCV_LOCAL_MODE = "1"
 $env:FITCV_CP_INLINE_EXECUTION = "1"
 $hostName = [string]$config.host
@@ -175,6 +185,13 @@ try {
         Start-Sleep -Seconds 1
     }
     if ($backend.HasExited) {
+        if (Test-Path -LiteralPath $pendingStoragePath) {
+            $pending = Get-Content -LiteralPath $pendingStoragePath -Raw | ConvertFrom-Json
+            if ($pending.operation -in @("relocate", "import")) {
+                Write-Host "FitCV stopped for a storage operation. Run this launcher again to finish."
+                return
+            }
+        }
         throw "FitCV backend stopped unexpectedly."
     }
     throw "FitCV frontend stopped unexpectedly."

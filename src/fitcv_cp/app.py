@@ -7843,6 +7843,18 @@ def create_app(
                 supplied_token = request.headers.get("x-fitcv-csrf") or request.cookies.get("fitcv_csrf") or ""
                 if not secrets.compare_digest(supplied_token, csrf_token):
                     return Response("Invalid CSRF token", status_code=403)
+            # Snapshot and cold storage transitions require a quiet workspace.
+            # Reads remain available; block conflicting writes until the
+            # storage operation finishes or the app shuts down.
+            if unsafe and (
+                getattr(app.state, "local_storage_operation", None)
+                or (getattr(app.state, "local_draining", False)
+                    and request.url.path != "/local/system/shutdown")
+            ):
+                return JSONResponse(
+                    {"detail": "FitCV local storage operation in progress; wait or restart FitCV."},
+                    status_code=409,
+                )
             setup_path = request.url.path
             setup_method = request.method.upper()
             allowed_run_lifecycle_action = (

@@ -283,6 +283,152 @@ def test_restore_rejects_checksum_drift(tmp_path: Path) -> None:
     with pytest.raises(ValueError, match="checksum"):
         restore_backup_archive(archive, tmp_path / "restore")
 
+def _make_backup_source(tmp_path: Path):
+    from fitcv_cp.local_storage import local_storage_paths
+
+    paths = local_storage_paths(tmp_path / "bootstrap.json", tmp_path / "data")
+    paths.data_root.mkdir()
+    with sqlite3.connect(paths.sqlite_path) as connection:
+        connection.execute("CREATE TABLE sample (value BLOB)")
+        connection.execute("INSERT INTO sample VALUES (zeroblob(12000))")
+        connection.execute("PRAGMA user_version=7")
+    return paths
+
+
+def _write_test_backup(archive, files, *, schema_version=7, declared=None):
+    if declared is None:
+        declared = [
+            {"path": name, "size": len(data), "sha256": hashlib.sha256(data).hexdigest()}
+            for name, data in files
+        ]
+    with zipfile.ZipFile(archive, "w") as bundle:
+        bundle.writestr("manifest.json", json.dumps({
+            "format": "fitcv-backup.v1",
+            "data_layout_version": 1,
+            "db_schema_version": schema_version,
+            "files": declared,
+        }))
+        for name, data in files:
+            bundle.writestr(name, data)
+
+
+def test_backup_zip64_streaming_roundtrip(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    from fitcv_cp import local_storage
+
+    paths = _make_backup_source(tmp_path)
+    run = paths.artifacts_path / "run-id"
+    run.mkdir(parents=True)
+    (run / "result.json").write_bytes(b"result" * 2048)
+    # Force ZIP64 with kilobytes rather than allocating a multi-gigabyte fixture.
+    monkeypatch.setattr(zipfile, "ZIP64_LIMIT", 1024)
+    monkeypatch.setattr(local_storage, "BACKUP_CHUNK_BYTES", 128)
+    original_read = zipfile.ZipFile.read
+
+    def reject_unbounded_payload_read(bundle, name, *args, **kwargs):
+        assert getattr(name, "filename", name) == "manifest.json"
+        return original_read(bundle, name, *args, **kwargs)
+
+    monkeypatch.setattr(zipfile.ZipFile, "read", reject_unbounded_payload_read)
+    archive = create_backup_archive(
+        paths, tmp_path / "zip64.fitcv.zip", app_version="test", completed_run_ids={"run-id"},
+    )
+    restored = restore_backup_archive(archive, tmp_path / "restored", current_db_schema_version=7)
+    with sqlite3.connect(restored.sqlite_path) as connection:
+        assert connection.execute("SELECT length(value) FROM sample").fetchone() == (12000,)
+    assert (restored.artifacts_path / "run-id/result.json").read_bytes() == b"result" * 2048
+    with zipfile.ZipFile(archive) as bundle:
+        assert bundle.getinfo("fitcv.sqlite3").extract_version == 45
+
+
+@pytest.mark.parametrize("names", [
+    ["artifacts/run/../file"],
+    ["artifacts/run/./file"],
+    ["artifacts/run//file"],
+    ["artifacts/run/file:stream"],
+    ["artifacts/run/NUL.txt"],
+    ["artifacts/run/trailing."],
+    ["artifacts/run/trailing "],
+    ["artifacts/run/file", "artifacts/RUN/other"],
+    ["artifacts/run/file", "artifacts/run/FILE"],
+    ["artifacts/run/file", "artifacts/run/file/child"],
+    ["config/other.yaml"],
+    ["logs/secret.txt"],
+])
+def test_restore_rejects_nonportable_and_unowned_paths(tmp_path: Path, names: list[str]) -> None:
+    archive = tmp_path / "bad.fitcv.zip"
+    _write_test_backup(archive, [(name, b"data") for name in names])
+    target = tmp_path / "restore"
+    with pytest.raises(ValueError):
+        restore_backup_archive(archive, target)
+    assert not target.exists()
+    assert not list(tmp_path.glob("fitcv-restore-*"))
+
+
+def test_restore_rejects_actual_schema_mismatch(tmp_path: Path) -> None:
+    paths = _make_backup_source(tmp_path)
+    archive = tmp_path / "bad.fitcv.zip"
+    _write_test_backup(archive, [("fitcv.sqlite3", paths.sqlite_path.read_bytes())], schema_version=1)
+    target = tmp_path / "restore"
+    with pytest.raises(ValueError, match="schema does not match"):
+        restore_backup_archive(archive, target, current_db_schema_version=1)
+    assert not target.exists()
+
+
+def test_restore_rejects_corrupt_sqlite_with_valid_digest(tmp_path: Path) -> None:
+    archive = tmp_path / "bad.fitcv.zip"
+    _write_test_backup(archive, [("fitcv.sqlite3", b"not a database")])
+    target = tmp_path / "restore"
+    with pytest.raises(ValueError, match="invalid"):
+        restore_backup_archive(archive, target)
+    assert not target.exists()
+
+
+def test_restore_rejects_duplicate_declarations(tmp_path: Path) -> None:
+    paths = _make_backup_source(tmp_path)
+    payload = paths.sqlite_path.read_bytes()
+    entry = {"path": "fitcv.sqlite3", "size": len(payload), "sha256": hashlib.sha256(payload).hexdigest()}
+    archive = tmp_path / "bad.fitcv.zip"
+    _write_test_backup(archive, [("fitcv.sqlite3", payload)], declared=[entry, entry])
+    target = tmp_path / "restore"
+    with pytest.raises(ValueError, match="duplicate entry"):
+        restore_backup_archive(archive, target)
+    assert not target.exists()
+
+
+def test_backup_enforces_restore_limits_before_publish(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    from fitcv_cp import local_storage
+
+    paths = _make_backup_source(tmp_path)
+    archive = tmp_path / "limited.fitcv.zip"
+    monkeypatch.setattr(local_storage, "MAX_BACKUP_MEMBER_BYTES", 1024)
+    with pytest.raises(ValueError, match="size limit"):
+        create_backup_archive(paths, archive, app_version="test")
+    assert not archive.exists()
+    assert not list(tmp_path.glob("*.tmp"))
+
+
+def test_restore_rejects_oversized_manifest_before_read(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    from fitcv_cp import local_storage
+
+    archive = tmp_path / "bad.fitcv.zip"
+    _write_test_backup(archive, [])
+    monkeypatch.setattr(local_storage, "MAX_BACKUP_MANIFEST_BYTES", 16)
+    with pytest.raises(ValueError, match="manifest exceeds size"):
+        restore_backup_archive(archive, tmp_path / "restore")
+
+
+def test_restore_does_not_replace_existing_destination(tmp_path: Path) -> None:
+    paths = _make_backup_source(tmp_path)
+    archive = create_backup_archive(paths, tmp_path / "backup.fitcv.zip", app_version="test")
+    target = tmp_path / "restore"
+    target.mkdir()
+    marker = target / "keep.txt"
+    marker.write_text("unchanged", encoding="utf-8")
+    with pytest.raises(ValueError, match="must not already exist"):
+        restore_backup_archive(archive, target)
+    assert marker.read_text(encoding="utf-8") == "unchanged"
+
+
 def test_pending_operation_is_atomic_and_versioned(tmp_path: Path) -> None:
     path = tmp_path / "pending.json"
 
