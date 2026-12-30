@@ -275,6 +275,45 @@ def validate_data_root_destination(
     return resolved
 
 
+
+def validate_workspace_target(
+    destination: Path,
+    *,
+    source_root: Path,
+    operation: str,
+    required_bytes: int = 0,
+) -> Path:
+    """Check a cold storage target without creating it or touching its files."""
+    if operation not in {"relocate", "import"}:
+        raise ValueError("Unsupported workspace operation")
+    if not destination.is_absolute():
+        raise ValueError("FitCV destination must be an absolute path")
+    target = destination.resolve()
+    source = source_root.resolve()
+    if target == source or target in source.parents or source in target.parents:
+        raise ValueError("Destination must be separate from the current workspace")
+    if str(target).startswith("\\\\"):
+        raise ValueError("FitCV destination cannot use a network path")
+    if os.name == "nt":
+        import ctypes
+
+        if ctypes.windll.kernel32.GetDriveTypeW(f"{target.drive}\\") in {0, 1, 2, 4, 5}:
+            raise ValueError("FitCV destination must use a local fixed drive")
+    if destination.is_symlink() or target.exists():
+        if operation == "import":
+            raise ValueError("Restore destination must not already exist")
+        if destination.is_symlink() or not target.is_dir() or any(target.iterdir()):
+            raise ValueError("Relocation destination must be an empty folder")
+    parent = target
+    while not parent.exists() and parent != parent.parent:
+        parent = parent.parent
+    if not parent.is_dir():
+        raise ValueError("Destination parent is not a directory")
+    if shutil.disk_usage(parent).free < max(0, required_bytes):
+        raise ValueError("FitCV destination has insufficient free space")
+    return target
+
+
 def _paths(bootstrap_path: Path, data_root: Path) -> LocalStoragePaths:
     return LocalStoragePaths(
         bootstrap_path=bootstrap_path,
@@ -654,14 +693,17 @@ def _check_sqlite_integrity(path: Path) -> None:
     if result.lower() != "ok":
         raise ValueError(f"SQLite integrity check failed: {result}")
 
-def inspect_local_storage(paths: LocalStoragePaths) -> dict[str, Any]:
+def inspect_local_storage(paths: LocalStoragePaths, *, check_integrity: bool = True) -> dict[str, Any]:
     integrity = "missing"
     schema_version = 0
     if paths.sqlite_path.exists():
         try:
-            _check_sqlite_integrity(paths.sqlite_path)
-            integrity = "ok"
             schema_version = _sqlite_schema_version(paths.sqlite_path)
+            if check_integrity:
+                _check_sqlite_integrity(paths.sqlite_path)
+                integrity = "ok"
+            else:
+                integrity = "not_checked"
         except (OSError, sqlite3.Error, ValueError) as exc:
             integrity = f"error:{type(exc).__name__}"
     backups = list(paths.backups_path.glob("*.fitcv.zip")) if paths.backups_path.exists() else []
@@ -930,12 +972,13 @@ def relocate_data_root(source: Path, destination: Path) -> Path:
     if destination.exists() and any(destination.iterdir()):
         raise ValueError("FitCV Local destination must be empty")
     source_size = sum(path.stat().st_size for path in source.rglob("*") if path.is_file())
-    resolved = validate_data_root_destination(
-        destination,
-        source_root=source,
-        source_size_bytes=source_size,
+    resolved = validate_workspace_target(
+        destination, source_root=source, operation="relocate",
+        required_bytes=source_size + MINIMUM_RELOCATION_HEADROOM_BYTES,
     )
-    resolved.rmdir()
+    resolved.parent.mkdir(parents=True, exist_ok=True)
+    if resolved.exists():
+        resolved.rmdir()  # only an explicitly selected empty directory
     staging = Path(tempfile.mkdtemp(prefix="fitcv-relocate-", dir=resolved.parent))
     excluded_names = {
         ".fitcv-local-runtime.json",
@@ -965,7 +1008,9 @@ def relocate_data_root(source: Path, destination: Path) -> Path:
         ) as target_connection:
             source_connection.backup(target_connection)
         _check_sqlite_integrity(target_db)
-        os.replace(staging, resolved)
+        if resolved.exists() or resolved.is_symlink():
+            raise ValueError("FitCV Local destination changed during relocation")
+        os.rename(staging, resolved)
         return resolved
     finally:
         if staging.exists():

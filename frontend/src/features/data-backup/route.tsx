@@ -13,6 +13,7 @@ type DataStatus = {
     last_backup_at: string | null;
   };
   active_work_reasons: string[];
+  storage_notice?: string | null;
   capabilities: { can_backup: boolean; can_import: boolean; can_relocate: boolean; folder_picker: boolean };
 };
 type Backup = { filename: string; size_bytes: number; created_at: string; download_url: string };
@@ -181,6 +182,7 @@ export const DataBackupPage: React.FC = () => {
         onRetry={() => void perform("load", load)} />
     ) : <div className="data-backup-stack">
       {error && <Notice variant="error">{error}</Notice>}
+      {status.storage_notice && <Notice variant="warn">{status.storage_notice}</Notice>}
       {restart && <Notice variant="success">FitCV will stop to prepare the workspace at <strong>{restart.destination}</strong>.
         Start FitCV again to finish the operation. Your current workspace is preserved.</Notice>}
       {status.active_work_reasons.length > 0 && <Notice variant="warn">
@@ -196,7 +198,7 @@ export const DataBackupPage: React.FC = () => {
         <dl className="data-backup-meta">
           <div><dt>Database size</dt><dd>{formatBackupSize(status.storage.database_size_bytes)}</dd></div>
           <div><dt>Schema version</dt><dd>{status.storage.database_schema_version ?? "Unknown"}</dd></div>
-          <div><dt>Integrity</dt><dd>{status.storage.database_integrity || "Not checked"}</dd></div>
+          <div><dt>Integrity</dt><dd>{status.storage.database_integrity === "not_checked" ? "Not checked" : status.storage.database_integrity || "Not checked"}</dd></div>
         </dl>
         <p className="data-backup-copy">The database is stored in your FitCV workspace. Changing its location moves the entire workspace, not just the database file.</p>
         {!moving && <div className="data-backup-actions">

@@ -1119,3 +1119,19 @@ def test_first_launch_does_not_publish_metadata_or_open_browser_when_lifespan_fa
     browser_open.assert_not_called()
     tray.start.assert_not_called()
     assert not metadata_path.exists()
+
+def test_storage_reservation_blocks_new_inline_work():
+    from fitcv_cp.local_app import LocalAppBusyError, LocalJobExecutor
+
+    executor = LocalJobExecutor()
+    try:
+        assert executor.reserve_storage()
+        assert executor.is_busy()
+        assert not executor.reserve_storage()
+        with pytest.raises(LocalAppBusyError):
+            executor.submit(lambda: 1)
+        executor.release_storage()
+        assert executor.submit(lambda: 2).result(timeout=5) == 2
+        assert executor.reserve_storage()
+    finally:
+        executor.shutdown()

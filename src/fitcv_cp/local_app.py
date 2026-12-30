@@ -19,6 +19,7 @@ lifecycle:
 from __future__ import annotations
 
 import argparse
+import hashlib
 from contextlib import contextmanager
 from contextvars import ContextVar
 import http.client
@@ -49,6 +50,7 @@ from fitcv_cp.local_storage import (
     reset_local_database,
     restore_backup_archive,
     sqlite_schema_version,
+    validate_workspace_target,
     write_bootstrap,
     write_pending_operation,
 )
@@ -74,6 +76,7 @@ class LocalJobExecutor:
         self._executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="fitcv-local")
         self._lock = threading.Lock()
         self._active: Future[object] | None = None
+        self._storage_reserved = False
         self._admission_callback: ContextVar[Callable[[], object] | None] = ContextVar(
             "fitcv_local_executor_admission_callback", default=None
         )
@@ -91,7 +94,7 @@ class LocalJobExecutor:
         self, function: Callable[..., _Result], *args: object
     ) -> Future[_Result]:
         with self._lock:
-            if self._active is not None and not self._active.done():
+            if self._storage_reserved or (self._active is not None and not self._active.done()):
                 raise LocalAppBusyError("FitCV Local is already running a job")
             callback = self._admission_callback.get()
             if callback is not None:
@@ -102,7 +105,18 @@ class LocalJobExecutor:
 
     def is_busy(self) -> bool:
         with self._lock:
-            return self._active is not None and not self._active.done()
+            return self._storage_reserved or (self._active is not None and not self._active.done())
+
+    def reserve_storage(self) -> bool:
+        with self._lock:
+            if self._storage_reserved or (self._active is not None and not self._active.done()):
+                return False
+            self._storage_reserved = True
+            return True
+
+    def release_storage(self) -> None:
+        with self._lock:
+            self._storage_reserved = False
 
     def shutdown(self) -> None:
         self._executor.shutdown(wait=True, cancel_futures=False)
@@ -130,6 +144,8 @@ def process_pending_storage_operation(*, app_version: str) -> Path | None:
     if bootstrap is None:
         raise RuntimeError("FitCV Local cannot apply pending storage operation without bootstrap")
     previous_root = Path(str(bootstrap["data_root"])).resolve()
+    if pending.get("source_root") and Path(str(pending["source_root"])).resolve() != previous_root:
+        raise ValueError("Current workspace changed since the storage operation was scheduled")
     if pending["operation"] == "reset_database":
         paths = local_storage_paths(bootstrap_path, previous_root)
         reset_local_database(paths, app_version=app_version)
@@ -142,6 +158,16 @@ def process_pending_storage_operation(*, app_version: str) -> Path | None:
         new_root = relocate_data_root(previous_root, destination)
     else:
         archive = Path(str(pending.get("archive") or ""))
+        destination = validate_workspace_target(
+            destination, source_root=previous_root, operation="import",
+            required_bytes=int(pending.get("required_bytes") or 0),
+        )
+        expected_hash = pending.get("archive_sha256")
+        if expected_hash:
+            with archive.open("rb") as handle:
+                actual_hash = hashlib.file_digest(handle, "sha256").hexdigest()
+            if actual_hash != expected_hash:
+                raise ValueError("Backup archive changed since preview")
         new_root = restore_backup_archive(
             archive,
             destination,
@@ -149,6 +175,15 @@ def process_pending_storage_operation(*, app_version: str) -> Path | None:
         ).data_root
     write_bootstrap(bootstrap_path, new_root, app_version)
     pending_path.unlink()
+    # Only remove the staged copy produced by the UI. Never remove the
+    # original backup selected by the user or a manually scheduled archive.
+    if pending["operation"] == "import" and pending.get("archive_sha256"):
+        uploads = local_storage_paths(bootstrap_path, previous_root).uploads_path.resolve()
+        if archive.parent.resolve() == uploads and archive.name.startswith("fitcv-import-") and archive.name.endswith(".fitcv.zip"):
+            try:
+                archive.unlink(missing_ok=True)
+            except OSError:
+                logger.warning("Could not remove a staged FitCV import archive")
     return previous_root
 
 

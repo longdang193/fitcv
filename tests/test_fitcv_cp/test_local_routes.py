@@ -547,8 +547,8 @@ def test_system_and_data_backup_match_frozen_prototype_contract(
     assert '<details class="section-card collapsible-section"><summary' in system.text
     assert 'id="download-workspace-backup"' in system.text
     assert 'id="choose-workspace-backup"' in system.text
-    assert 'id="restore-workspace-backup"' in system.text
-    assert 'class="backup-file"' in system.text
+    assert '/app/#/settings/data-backup' in system.text
+    assert 'class="backup-file"' not in system.text  # legacy import delegates to the safe preview UI
     assert system.text.count('data-backup-component') == 1
     assert compatibility.text.count('data-backup-component') == 1
     assert "Move data" not in compatibility.text
@@ -912,6 +912,141 @@ def test_data_page_and_backup_download(local_client: TestClient) -> None:
     assert backup.status_code == 200
     with zipfile.ZipFile(io.BytesIO(backup.content)) as bundle:
         assert json.loads(bundle.read("manifest.json"))["format"] == "fitcv-backup.v1"
+
+
+
+def test_data_status_is_lightweight_and_reports_storage_capabilities(local_client: TestClient, monkeypatch: pytest.MonkeyPatch) -> None:
+    def no_scan(*_args, **_kwargs):
+        raise AssertionError("Routine status must not scan the whole database")
+
+    monkeypatch.setattr("fitcv_cp.local_storage._check_sqlite_integrity", no_scan)
+    response = local_client.get("/local/data/status")
+    assert response.status_code == 200
+    data = response.json()
+    assert data["storage"]["database_integrity"] == "not_checked"
+    assert data["storage"]["database_size_bytes"] > 0
+    assert data["capabilities"]["can_backup"]
+    assert data["capabilities"]["can_relocate"]
+
+
+def test_backup_receipt_native_download_and_restore_preview(
+    local_client: TestClient, tmp_path: Path
+) -> None:
+    from fitcv_cp.local_app import process_pending_storage_operation
+    from fitcv_cp.local_storage import write_bootstrap
+
+    paths = local_routes._local_paths()
+    write_bootstrap(paths.bootstrap_path, paths.data_root, "test")
+    shutdown = MagicMock()
+    local_client.app.state.local_shutdown_callback = shutdown
+    source = paths.sqlite_path
+    with sqlite3.connect(source) as connection:
+        connection.execute("CREATE TABLE backup_canary (value TEXT)")
+        connection.execute("INSERT INTO backup_canary VALUES ('original')")
+    local_client.get("/local/data/status")
+    response = local_client.post("/local/data/backups", headers=_csrf_headers(local_client))
+    assert response.status_code == 200, response.text
+    receipt = response.json()
+    original = paths.backups_path / receipt["filename"]
+    assert original.is_file()
+    assert receipt["size_bytes"] == original.stat().st_size
+    download = local_client.get(receipt["download_url"])
+    assert download.status_code == 200
+    assert download.headers["cache-control"] == "no-store"
+    assert download.content == original.read_bytes()
+    assert local_client.get("/local/data/backups/secret.txt").status_code == 404
+
+    # Preview is non-destructive; confirmation is separate.
+    response = local_client.post(
+        "/local/data/import/preview",
+        files={"archive": (receipt["filename"], download.content, "application/zip")},
+        headers=_csrf_headers(local_client),
+    )
+    assert response.status_code == 200, response.text
+    preview = response.json()
+    assert preview["database_size_bytes"] > 0
+    assert "archive" not in preview and "archive_sha256" not in preview
+    pending = paths.bootstrap_path.parent / "pending-operation.json"
+    assert not pending.exists()
+    shutdown.assert_not_called()
+    wrong = local_client.post(
+        "/local/data/import/confirm",
+        json={"preview_id": "wrong", "destination": str(tmp_path / "restored")},
+        headers=_csrf_headers(local_client),
+    )
+    assert wrong.status_code == 409
+    for target in (paths.data_root, paths.data_root / "child", paths.data_root.parent):
+        invalid = local_client.post(
+            "/local/data/import/confirm",
+            json={"preview_id": preview["preview_id"], "destination": str(target)},
+            headers=_csrf_headers(local_client),
+        )
+        assert invalid.status_code == 422, invalid.text
+    assert not pending.exists()
+    local_client.app.state.run_store.list_runs_fn = lambda **_: [
+        types.SimpleNamespace(run_id="active-one", status="running")
+    ]
+    blocked = local_client.post(
+        "/local/data/import/confirm",
+        json={"preview_id": preview["preview_id"], "destination": str(tmp_path / "restored")},
+        headers=_csrf_headers(local_client),
+    )
+    assert blocked.status_code == 409
+    local_client.app.state.run_store.list_runs_fn = lambda **_: []
+    destination = tmp_path / "restored"
+    confirm = local_client.post(
+        "/local/data/import/confirm",
+        json={"preview_id": preview["preview_id"], "destination": str(destination)},
+        headers=_csrf_headers(local_client),
+    )
+    assert confirm.status_code == 202, confirm.text
+    operation = json.loads(pending.read_text(encoding="utf-8"))
+    staged = Path(operation["archive"])
+    assert operation["source_root"] == str(paths.data_root)
+    assert len(operation["archive_sha256"]) == 64
+    assert not destination.exists()
+    shutdown.assert_called_once()
+    assert process_pending_storage_operation(app_version="test") == paths.data_root
+    assert source.is_file() and original.is_file() and not staged.exists()
+    assert not pending.exists()
+    with sqlite3.connect(destination / "fitcv.sqlite3") as connection:
+        assert connection.execute("SELECT value FROM backup_canary").fetchone()[0] == "original"
+
+
+def test_preview_cancel_discards_only_staged_copy(local_client: TestClient) -> None:
+    local_client.get("/local/data/status")
+    backup = local_client.post("/local/data/backups", headers=_csrf_headers(local_client)).json()
+    download = local_client.get(backup["download_url"])
+    preview = local_client.post(
+        "/local/data/import/preview",
+        files={"archive": (backup["filename"], download.content, "application/zip")},
+        headers=_csrf_headers(local_client),
+    ).json()
+    paths = local_routes._local_paths()
+    staged = list(paths.uploads_path.glob("fitcv-import-*.fitcv.zip"))
+    assert len(staged) == 1
+    discard = local_client.delete(f"/local/data/import/preview/{preview['preview_id']}", headers=_csrf_headers(local_client))
+    assert discard.status_code == 200
+    assert not staged[0].exists()
+    assert (paths.backups_path / backup["filename"]).is_file()
+
+
+def test_relocation_rejects_nonempty_and_nested_targets(local_client: TestClient, tmp_path: Path) -> None:
+    paths = local_routes._local_paths()
+    occupied = tmp_path / "occupied"
+    occupied.mkdir()
+    marker = occupied / "keep.txt"
+    marker.write_text("unchanged", encoding="utf-8")
+    local_client.get("/local/data/status")
+    for destination in (occupied, paths.data_root, paths.data_root / "child", paths.data_root.parent):
+        response = local_client.post(
+            "/local/data/relocate", data={"destination": str(destination)},
+            headers=_csrf_headers(local_client),
+        )
+        assert response.status_code == 422, response.text
+    assert marker.read_text(encoding="utf-8") == "unchanged"
+    assert not (paths.data_root / "child").exists()
+    assert not (paths.bootstrap_path.parent / "pending-operation.json").exists()
 
 
 def test_relocation_request_persists_cold_operation_and_signals_shutdown(
