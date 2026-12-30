@@ -107,6 +107,8 @@ Shortlist ownership:
 - below-cutoff audit rows exist only in the versioned shortlist stage artifact. They never enter checkpoints, shortlist persistence, AI scoring, ranking, exports, or fit labels.
 - full-run and continuation paths share the same production row contract; continuation preserves prior completed stage artifacts without persisting audit rows in checkpoint state.
 - Requirement-aware Shortlist keeps standalone diagnostics for display and passes item-level findings from selected compound branches to Ranking after applying parent qualifiers. Older checkpoints without scoped findings do not promote standalone diagnostics to proof.
+- Requirement-aware Shortlist uses the deterministic shortlist proof adapter: all attested support, partial, and contradictory findings survive lexical relevance pool limits. Semantic relevance is deferred intentionally to downstream CV evidence retrieval; requested alignment remains configured, zero shortlist embeddings are not a provider fallback, and provenance records this execution mode.
+- `scripts/benchmarks/benchmark_semantic_embedding_retrieval.py` report schema v3 separates active proof (`--mode shortlist`, no model probe or embedding calls) from the CV evidence retrieval kernel (`--mode cv`, cold/warm/provider-unavailable measurements). Standalone batching and hot-path microbenchmarks are explicitly outside active retrieval timings. `--mode all` includes both paths and synthetic smoke; `--provider-mode controlled` uses only deterministic local fixtures. Historical v2 warm/cache metrics measured a different Shortlisting execution contract and are not directly comparable.
 - CV generation validates handed-off evidence against the current profile before optional retrieval. Composer and Validator receive requirement-specific qualifier gaps from the same scoped findings as Ranking.
 
 ## Prototype Control-Plane Contract
@@ -331,6 +333,24 @@ current run and stage state, validates incremental projections, and applies
 snapshot rows, lifecycle status, checkpoint, and event writes atomically. A
 revision conflict therefore rejects the prepared value before any snapshot
 write; preparation never carries authorization decisions across revisions.
+
+Large durable checkpoint JSON strings use lossless SQLite storage encoding
+starting with control-plane schema 13. The existing public checkpoint schema,
+replay identities and digest rules are unchanged. Only beneficial strings
+of at least 256 KiB are encoded (fast zlib level 1, base64, version, original
+byte count and SHA-256); the decoder bounds output to the attested size and
+rejects corrupt/truncated streams. Checkpoints above the 512 MiB codec cap
+or without a size benefit remain plain, as do earlier schema-12 records.
+Ordinary summary/status/settings/event updates do not decode or re-encode
+the checkpoint. Large checkpoint replacements compress before the writer
+lock, trading some pre-lock CPU for less SQLite storage and write pressure.
+
+Startup accepts schema 12, leaves existing checkpoint data untouched, and
+advances the schema gate to 13 without rebuilding v12 result aggregates.
+Older application/worker versions reject schema 13 rather than risk
+misreading a compressed checkpoint as empty continuation state. A downgrade
+therefore requires a pre-upgrade database backup; do not lower `user_version`
+manually. Full-detail/resume/replay reads return the original JSON string.
 
 #### Run-Attempt Ownership and Reconciliation Semantics
 

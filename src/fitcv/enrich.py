@@ -1416,7 +1416,7 @@ def _ground_language_quotes(evidence: list[dict[str, str]], language: str, sourc
                 right = min(ends) if ends else len(source)
                 candidate = source[left:right].strip()
                 if (len(candidate) <= 500 and multiple_languages_mentioned(candidate)
-                        and re.search(r"\b(?:und|and|oder|or|sowie)\b", candidate, re.I)
+                        and re.search(r"\b(?:und|and|oder|or|sowie)\b|&", candidate, re.I)
                         and qualitative_language_level(candidate, language) != "unspecified"):
                     exact = candidate
             grounded.append({"source_field": "description", "text": exact})
@@ -1431,7 +1431,7 @@ def _ground_language_quotes(evidence: list[dict[str, str]], language: str, sourc
             candidate = raw.strip()
             if not candidate or len(candidate) > 500 or not language_mentioned(candidate, language):
                 continue
-            if not multiple_languages_mentioned(candidate) or not re.search(r"\b(?:und|and|oder|or|sowie)\b", candidate, re.I):
+            if not multiple_languages_mentioned(candidate) or not re.search(r"\b(?:und|and|oder|or|sowie)\b|&", candidate, re.I):
                 continue
             # Coordinate only explicitly language-related evidence, requiring
             # the same qualification/knowledge wording in addition to the name.

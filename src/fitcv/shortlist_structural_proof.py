@@ -76,6 +76,28 @@ def _office_identity(text):
     return suite, components
 
 
+def _job_label_identity(text: str):
+    """Match only common employer labels and their unambiguous paraphrases."""
+    text = _wording(text)
+    duration = re.fullmatch(
+        r"(?:dauer:\s*|umfang:\s*|duration:\s*|praktikumsdauer(?: von)? |internship duration(?: of| is)? )"
+        r"(\d+) (?:monate[n]?|months?)", text,
+    )
+    if duration:
+        return "duration", int(duration[1])
+    start = re.fullmatch(
+        r"(?:start(?:datum| date)?(?::\s*| )|internship starts? |arbeitsbeginn(?::\s*| ))"
+        r"((?:fr\u00fchestens (?:ab |am )?|no earlier than |ab )?\d{1,2}\.\d{1,2}\.\d{4}|ab sofort|immediately)", text,
+    )
+    if start:
+        value = re.sub(r"^fr\u00fchestens (?:ab |am )?", "no earlier than ", start[1])
+        return "start", value
+    mode = re.fullmatch(r"(?:(?:arbeitszeit|working time):\s*)?(vollzeit|teilzeit|full-time|part-time)(?: working hours)?", text)
+    if mode:
+        return "hours", {"vollzeit": "full-time", "teilzeit": "part-time"}.get(mode[1], mode[1])
+    return None
+
+
 def standalone_clause_quotes(job: Mapping[str, Any]):
     """Only complete typed leaves with an independently exact source line.
 
@@ -138,6 +160,10 @@ def standalone_clause_quotes(job: Mapping[str, Any]):
                 or (office_quote is not None and _office_identity(_SKILL_PREFIX.sub("", value)) == office_quote)
                 or _literal_skill_anchor(c, quote) is not None
                 or (c.get("scope_kind") == "candidate" and office_quote is not None)
+                or (c.get("clause_type") == "employment_constraint"
+                    and _ATTESTED_JOB_LABEL.fullmatch(quote)
+                    and _job_label_identity(quote) is not None
+                    and _job_label_identity(value) == _job_label_identity(quote))
                 or (c.get("scope_kind") == "job_condition" and _ATTESTED_JOB_LABEL.fullmatch(quote))):
             yield c, re.sub(r"^(?:du bist|you are) ", "", quote).replace("start: ", "start ") if not quote.startswith("vertrag: ") else value
 
@@ -254,7 +280,10 @@ def project_job_conditions(job, states):
     conditions = {c["occurrence_id"]: wording for c, wording in standalone_clause_quotes(job)
                   if c.get("clause_type") == "employment_constraint" and _condition_qualifiers_match(c, wording)
                   and (_JOB_CONDITION.fullmatch(wording) or (
-                      c.get("scope_kind") == "job_condition" and _ATTESTED_JOB_LABEL.fullmatch(wording)
+                      _ATTESTED_JOB_LABEL.fullmatch(wording)
+                      and (c.get("scope_kind") == "job_condition"
+                           or (_job_label_identity(wording) is not None
+                               and _job_label_identity(c.get("value")) == _job_label_identity(wording)))
                   ))}
     return [
         {**row, "category": "job_condition", "source_category": row["category"],

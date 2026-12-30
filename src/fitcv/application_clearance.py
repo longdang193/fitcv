@@ -294,6 +294,7 @@ def _unresolved_source_scope(job: Mapping[str, Any], raw_source: str) -> bool:
 
 def assess_application_requirements(
     job: Mapping[str, Any], notes: Sequence[str], objective_notes: Sequence[str] = (),
+    *, candidate_profile: Mapping[str, Any] | None = None,
 ) -> list[dict[str, Any]]:
     """Keep ambiguous claims manual; downgrade only source-checked routine caveats.
 
@@ -326,6 +327,13 @@ def assess_application_requirements(
         isinstance(requirement, Mapping) and requirement.get("requirement_type") == "required"
         for requirement in job.get("language_requirements") or []
     )
+    from fitcv.application_requirement_proof import CandidateApplicationProof, citation_parts
+
+    candidate_proof = (
+        CandidateApplicationProof(job, candidate_profile, raw_sources, _rows(job), _ROUTINE_WORDS)
+        if candidate_profile and source else None
+    )
+    pending_proofs: dict[int, dict[str, Any]] = {}
     assessments: list[dict[str, Any]] = []
     objectives = set(objective_notes)
     for note in dict.fromkeys([*notes, *objective_notes]):
@@ -392,6 +400,10 @@ def assess_application_requirements(
                 and _conditional_enrollment_advisory(message)):
             classification = "informational"
             reason = "conditional_enrollment_document_not_requested_by_posting"
+        if (candidate_proof is not None and note not in objectives and note not in document_notes
+                and classification != "informational"
+                and (proof := candidate_proof.met_note(note)) is not None):
+            pending_proofs[len(assessments)] = proof
         assessments.append({
             "message": note,
             "classification": classification,
@@ -413,6 +425,36 @@ def assess_application_requirements(
             "topics": ["documents"],
             "source_evidence": [{"quote": quote, "occurrence_id": ""}],
         })
+    # A verified member of a mixed source requirement must not turn the
+    # entire root into a met requirement. Resolve it only if another note
+    # with the same exact quote keeps that root on the review path.
+    for index, proof in pending_proofs.items():
+        assessment = assessments[index]
+        quote = proof["source_quote"]
+        if proof.get("partial_root") and not any(
+            i not in pending_proofs and item["classification"] != "informational"
+            and (citation := citation_parts(item["message"])) is not None
+            and citation[1] == quote
+            for i, item in enumerate(assessments)
+        ):
+            continue
+        if proof["kind"] == "explicit_language_minimum":
+            fact = (
+                f'{proof["language"].capitalize()} {proof["actual_level"].upper()} '
+                f'meets {proof["required_level"].upper()}.'
+            )
+        elif proof["kind"] == "current_enrollment_named_field":
+            fact = "Current enrollment in named field: " + ", ".join(proof["matched_fields"]) + "."
+        else:
+            fact = "Documented initial experience with " + " and ".join(proof["matched_skills"]) + "."
+        assessment.update({
+            "reported_message": assessment["message"],
+            "message": fact + " Source requirement: " + quote,
+            "classification": "informational",
+            "reason": "verified_candidate_requirement_met",
+            "candidate_proof": proof,
+            "source_evidence": [{"quote": quote, "occurrence_id": proof.get("occurrence_id", "")}],
+        })
     return assessments
 
 
@@ -429,3 +471,14 @@ def application_requirement_fields(assessments: Sequence[Mapping[str, Any]]) -> 
         )),
         "application_requirement_assessments": [dict(item) for item in assessments],
     }
+
+
+def update_application_warnings(warnings: Sequence[str], assessments: Sequence[Mapping[str, Any]]) -> list[str]:
+    """Keep the original met-note in proof metadata, not as a contradictory visible warning."""
+    superseded = {
+        item.get("reported_message") for item in assessments
+        if item.get("reason") == "verified_candidate_requirement_met"
+    }
+    result = [warning for warning in warnings if warning not in superseded]
+    result.extend(item["message"] for item in assessments if item["message"] not in result)
+    return result

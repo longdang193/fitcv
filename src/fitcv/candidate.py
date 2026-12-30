@@ -1023,6 +1023,7 @@ _FALLBACK_ROLE_FAMILY_BY_ROLE = {
     "analytics engineer": "data_engineering",
     "bi analyst": "analytics",
     "business intelligence analyst": "analytics",
+    "business analyst": "analytics",
     "data analyst": "analytics",
     "data engineer": "data_engineering",
     "data scientist": "data_science",

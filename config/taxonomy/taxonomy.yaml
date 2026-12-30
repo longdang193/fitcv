@@ -79,6 +79,9 @@ role_taxonomy:
         - insights analyst
         - data quality analyst
         - credit analyst
+    business analyst:
+      aliases:
+        - business analytics analyst
     data engineer:
       aliases:
         - senior data engineer
@@ -106,6 +109,7 @@ role_taxonomy:
     analytics:
       roles:
         - data analyst
+        - business analyst
     data_engineering:
       roles:
         - data engineer

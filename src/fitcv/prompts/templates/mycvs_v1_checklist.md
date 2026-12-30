@@ -85,9 +85,9 @@ Each project should communicate WHY → WHAT/HOW → PROOF → VALUE. Begin with
 
 Check that supported critical job terms are searchable; role fit is meaningful; material claims trace to credible source material; project narratives show WHY, solution, proof, and value; historical titles and functional qualifiers are accurate; experience conveys verified outcome, scope, or practical relevance; skills, metrics, dates, URLs, and proficiency are defensible; recruiters can identify likely contribution quickly; and Markdown follows the exact reference.
 
-### Certificate Focus requirement
+### Certificate Focus requirement (conditional on verified topics)
 
-For every selected certificate, include a separate concise `Focus:` line with verified job-relevant topics when profile/evidence provides them. Do not infer course contents or leave a placeholder/empty Focus line. If focus details are unavailable, omit unsupported topics and surface the gap as a Validator warning; omit unsupported focus detail; omit a low-relevance certificate only if the section minimum is still met. Preserve verified issuer, date, and URL when available.
+A separate concise `Focus:` line is applicable only when the selected certificate has verified, record-local, job-relevant focus topics. Where supplied, the enabled-section policy is authoritative: an empty `allowed_topics` list requires omission of Focus, never a correction or policy conflict. Do not infer course contents or leave a placeholder or empty Focus line. If focus details are unavailable, omission is correct; omit a low-relevance certificate only if the section minimum is still met. Preserve verified issuer, date, and URL when available.
 
 ### Evidence integrity
 

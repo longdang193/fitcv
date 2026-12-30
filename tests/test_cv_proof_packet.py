@@ -174,7 +174,7 @@ def test_repeated_id_list_interning_is_exact_and_shallow_keys_remain_readable():
 
 
 def test_many_source_backed_occurrence_links_fit_packet_without_dropping_relations():
-    # Live failures: 83–97 evidence candidates, 800+ links with repeated hashes
+    # Live failures: 83Ã¢â‚¬â€œ97 evidence candidates, 800+ links with repeated hashes
     # and identical qualifier facts. Retain all distinct source/requirement IDs.
     refs = []
     requirements = []
@@ -216,3 +216,89 @@ def test_legacy_prompt_contracts_explain_compacted_proof_fields():
         for field in ("occurrence_links", "requirement_ids_equal_occurrence_ids", "proof_id_groups", "evidence_ids_group"):
             assert f"`{field}`" in rendered
         assert "never a cross-product" in rendered
+def test_indexed_profile_refs_reconstruct_exact_original_and_preserve_distinct_provenance():
+    from copy import deepcopy
+    from fitcv.cv_workflow.proof_packet import compact_cv_profile, index_profile_evidence_refs
+    refs = ["identifier-" + str(i) * 40 for i in range(10)]
+    profile = {"skills": [
+        {"id": f"skill-{i}", "evidence_refs": refs[:i]+refs[i+1:],
+         "origin": "derived", "support_status": "unknown" if i == 2 else "supported"}
+        for i in range(10)
+    ], "projects": [{"evidence_refs": refs[:3]}, {"evidence_refs": refs[:3]}],
+        "evidence": [{"text": "Potential skill only", "support_status": "unknown"}]}
+    original = deepcopy(profile)
+    compact = compact_cv_profile(profile)
+    indexed = index_profile_evidence_refs(compact)
+    assert "evidence_ref_index" in indexed
+    assert len(compact_json(indexed)) < len(compact_json(compact))
+    index = indexed.pop("evidence_ref_index")
+    assert len(set(index)) == len(index)
+    for row in indexed["skills"]:
+        row["evidence_refs"] = [index[i] for i in row["evidence_refs"]]
+    for key, refs in indexed["evidence_ref_groups"].items():
+        indexed["evidence_ref_groups"][key] = [index[i] for i in refs]
+    assert indexed == compact
+    assert original == profile
+
+
+def test_index_profile_refs_leaves_small_unknown_or_preexisting_index_formats_unchanged():
+    from fitcv.cv_workflow.proof_packet import index_profile_evidence_refs
+    for profile in (
+        {"skills": [{"evidence_refs": ["one"]}]},
+        {"skills": [{"evidence_refs": [7]}] + [{"evidence_refs": ["long-reference"*10]}]*20},
+        {"evidence_ref_index": ["existing"], "skills": [{"evidence_refs": [0]}]},
+        {"skills": [{"evidence_ref_groups": {"custom": ["other"]}}] + [{"evidence_refs": ["long-reference"*10]}]*20},
+    ):
+        assert index_profile_evidence_refs(profile) == profile
+
+
+def test_evidence_row_groups_roundtrip_all_selected_ids_and_negative_qualifiers():
+    from copy import deepcopy
+    repeated = ["Source-backed tag " + str(i) for i in range(20)]
+    source = {"document_id": "d", "locator": "exact" * 25}
+    rows = [
+        {"evidence_id": f"e{i}", "skills": repeated, "source_ref": source,
+         "text": "Exact source text", "support_status": "unknown" if i == 2 else "supported",
+         "requirement_assessments": {"r1": {"contradiction": i == 2, "qualifier_status": "unsupported"}}}
+        for i in range(8)
+    ]
+    rows[3]["skills"] = repeated[::-1]
+    original = deepcopy(rows)
+    ev, sm, ct = cv_prompt_proof_packet(rows, {}, {})
+    assert "evidence_field_groups" in ct
+    assert ev[3]["skills"] == repeated[::-1]
+    for row in ev:
+        for field, key in row.pop("field_groups", {}).items():
+            row[field] = ct["evidence_field_groups"][key]
+    assert ev == original
+    assert rows == original
+    assert ev[2]["requirement_assessments"]["r1"]["contradiction"] is True
+    assert sm == {}
+
+
+def test_evidence_row_groups_do_not_reinterpret_existing_fields_or_distinct_facts():
+    rows = [{"evidence_id": "e1", "field_groups": {"own": "existing"}, "skills": ["x"*200]},
+            {"evidence_id": "e2", "skills": ["x"*200]}]
+    ev, _, ct = cv_prompt_proof_packet(rows, {}, {})
+    assert ev == rows and "evidence_field_groups" not in ct
+
+
+def test_researcher_does_not_pack_candidate_proof(monkeypatch):
+    from fitcv.cv_workflow import runtime
+
+    def unexpected_pack(*args, **kwargs):
+        raise AssertionError("JD-only research must not pack candidate evidence")
+
+    class Captured(Exception):
+        pass
+
+    def capture(prompt_id, values):
+        assert prompt_id == "cv_workflow.research.v1"
+        assert values == {"title": "Analyst", "description": "Posting", "job_source_url": "", "job_source_label": ""}
+        raise Captured()
+
+    import pytest
+    monkeypatch.setattr(runtime, "cv_prompt_proof_packet", unexpected_pack)
+    monkeypatch.setattr(runtime, "render_prompt", capture)
+    with pytest.raises(Captured):
+        runtime._invoke_agent("cv_workflow.research.v1", {"job_title": "Analyst", "job_description": "Posting"}, {}, structured=False)

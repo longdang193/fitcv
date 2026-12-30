@@ -198,6 +198,60 @@ def _intern_context_id_lists(context: dict[str, Any]) -> dict[str, Any]:
     return packed
 
 
+
+def _intern_evidence_row_fields(evidence: Any, context: dict[str, Any]) -> tuple[Any, dict[str, Any]]:
+    """Share exact repeated values in evidence rows, without sharing proof decisions.
+
+    Keep each evidence identity, all unique fields, and its own qualifier and
+    contradiction decisions inline. The dictionary contains the original values
+    (not nested references), so each link resolves independently.
+    """
+    from collections import Counter
+
+    fields = ("skills", "responsibility_themes", "domain_tags", "source_refs",
+              "source_ref", "support_fragments")
+    if (not isinstance(evidence, list) or "evidence_field_groups" in context
+            or any(isinstance(row, dict) and "field_groups" in row for row in evidence)):
+        return evidence, context
+    counts: Counter[tuple[str, str]] = Counter()
+    for row in evidence:
+        if isinstance(row, dict):
+            for field in fields:
+                if field in row:
+                    value = compact_json(row[field])
+                    if len(value.encode("utf-8")) >= 100:
+                        counts[field, value] += 1
+    groups = {}
+    table = {}
+    for (field, value), count in counts.items():
+        key = f"e{len(table) + 1}"
+        # Account for the row reference and the single copy in the table;
+        # do not turn tiny repeated values into extra indirection.
+        if count > 1 and (count - 1) * len(value) > count * (len(field) + 30) + 30:
+            groups[field, value] = key
+            table[key] = json.loads(value)
+    if not table:
+        return evidence, context
+    projected = []
+    for row in evidence:
+        if not isinstance(row, dict):
+            projected.append(row)
+            continue
+        result = dict(row)
+        links = {}
+        for field in fields:
+            if field in row and (key := groups.get((field, compact_json(row[field])))):
+                result.pop(field)
+                links[field] = key
+        if links:
+            result["field_groups"] = links
+        projected.append(result)
+    packed_context = {**context, "evidence_field_groups": table}
+    if len(compact_json([projected, packed_context]).encode("utf-8")) >= len(compact_json([evidence, context]).encode("utf-8")):
+        return evidence, context
+    return projected, packed_context
+
+
 def cv_prompt_proof_packet(
     evidence: Any, selection_summary: Any, requirement_context: Any,
 ) -> tuple[Any, Any, Any]:
@@ -260,7 +314,8 @@ def cv_prompt_proof_packet(
                     health.append(status)
         if health:
             context["semantic_retrieval_health"] = health
-    return compact_evidence, compact_summary, _intern_context_id_lists(context)
+    compact_evidence, context = _intern_evidence_row_fields(compact_evidence, _intern_context_id_lists(context))
+    return compact_evidence, compact_summary, context
 
 
 def compact_cv_profile(profile: dict[str, Any]) -> dict[str, Any]:
@@ -307,3 +362,77 @@ def compact_cv_profile(profile: dict[str, Any]) -> dict[str, Any]:
     result = project(profile)
     result["evidence_ref_groups"] = {key: list(refs) for refs, key in groups.items()}
     return result
+
+
+def index_profile_evidence_refs(profile: dict[str, Any]) -> dict[str, Any]:
+    """Use one literal reference dictionary for dense profile provenance.
+
+    Only evidence_refs lists and the existing exact-list group table change
+    representation. A reference is never normalized, inferred or dropped.
+    Keep the simpler inline representation when indexing cannot save space.
+    """
+    from collections import Counter
+
+    if "evidence_ref_index" in profile:
+        return profile
+    counts: Counter[str] = Counter()
+    invalid_shape = False
+    groups = profile.get("evidence_ref_groups")
+    if isinstance(groups, dict):
+        for refs in groups.values():
+            if isinstance(refs, list) and all(isinstance(item, str) for item in refs):
+                counts.update(refs)
+            else:
+                return profile
+    elif groups is not None:
+        return profile
+
+    def visit(value: Any) -> None:
+        nonlocal invalid_shape
+        if isinstance(value, dict):
+            if value is not profile and "evidence_ref_groups" in value:
+                invalid_shape = True
+            refs = value.get("evidence_refs")
+            if "evidence_refs" in value:
+                if isinstance(refs, list) and all(isinstance(item, str) for item in refs):
+                    counts.update(refs)
+                else:
+                    invalid_shape = True
+            for key, child in value.items():
+                if key != "evidence_ref_groups":
+                    visit(child)
+        elif isinstance(value, list):
+            for child in value:
+                visit(child)
+
+    visit(profile)
+    # Index all refs in a dense profile; use no mixed integer/string encoding.
+    # A single unique ref might cost more, but the final size guard handles that.
+    if invalid_shape or not counts or sum(counts.values()) < 2 * len(counts):
+        return profile
+    index = list(counts)
+    positions = {ref: i for i, ref in enumerate(index)}
+
+    def encode(refs: Any) -> Any:
+        if isinstance(refs, list) and all(isinstance(item, str) for item in refs):
+            return [positions[item] for item in refs]
+        return refs
+
+    def project(value: Any) -> Any:
+        if isinstance(value, list):
+            return [project(child) for child in value]
+        if not isinstance(value, dict):
+            return value
+        result = {}
+        for key, child in value.items():
+            if key == "evidence_refs":
+                result[key] = encode(child)
+            elif key == "evidence_ref_groups" and isinstance(child, dict):
+                result[key] = {name: encode(refs) for name, refs in child.items()}
+            else:
+                result[key] = project(child)
+        return result
+
+    result = project(profile)
+    result["evidence_ref_index"] = index
+    return result if len(compact_json(result).encode("utf-8")) < len(compact_json(profile).encode("utf-8")) else profile

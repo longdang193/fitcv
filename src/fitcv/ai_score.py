@@ -60,7 +60,7 @@ from fitcv.evidence import (
     select_ranking_evidence,
 )
 from fitcv.candidate import flatten_rankable_skills
-from fitcv.ranking import compute_must_have_match, ranking_skill_key
+from fitcv.ranking import compute_must_have_match, ranking_skill_key, junior_training_track_context, training_track_ranking_context
 from fitcv.contracts import (
     is_preferred_job_language,
     is_suppressed_mandatory_alias,
@@ -1510,6 +1510,12 @@ def build_ranking_job_input(
             if _bounded_text(job.get(key), RANKING_TERM_MAX_CHARS)
         },
     }
+    # This targeted advisory is part of the rendered JD summary. Only the
+    # affected training packet gains the guidance, without changing the
+    # default prompt hash or adding screening or numeric ranking rules.
+    pathway_context = training_track_ranking_context(job, junior_training_track_context(profile))
+    if pathway_context:
+        requirements["opportunity_pathway_context"] = pathway_context
     # Reuse the existing bounded ranking review channel. Missing candidate-zone
     # source blocks are NOT asserted to be mandatory requirements, and never
     # gate screening. Ranking receives the actual source words as review data.

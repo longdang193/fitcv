@@ -6746,11 +6746,12 @@ def test_execute_manual_cv_generation_distinguishes_lifecycle_vs_artifact_persis
     assert mock_event_fail.call_args_list[-1].args[0].stage == "cv_manual_generation_failed"
 
 
-@pytest.mark.parametrize("with_required_source", [False, True])
+@pytest.mark.parametrize(("with_required_source", "with_met_source"), [(False, False), (True, False), (False, True)])
 def test_execute_manual_cv_generation_unranked_preserves_artifacts_and_handles_pdf_failure(
     monkeypatch,
     tmp_path: Path,
     with_required_source: bool,
+    with_met_source: bool,
 ) -> None:
     from fitcv.cv_generator import build_markdown_render_proof_identity
     from fitcv.evidence import build_evidence_projection
@@ -6779,6 +6780,10 @@ def test_execute_manual_cv_generation_unranked_preserves_artifacts_and_handles_p
             }
         ],
     }
+    if with_met_source:
+        profile["source_documents"] = [{"id": "language-doc", "origin": "uploaded"}]
+        profile["languages"] = [{"id": "lang-en", "name": "English", "level": "C1",
+                                 "source_refs": [{"document_id": "language-doc"}]}]
     expected_evidence_ids = {
         item["evidence_id"] for item in build_evidence_projection(profile)["items"]
     }
@@ -6832,6 +6837,14 @@ def test_execute_manual_cv_generation_unranked_preserves_artifacts_and_handles_p
         unranked_snapshot["description"] += " " + quote
         unranked_snapshot["mandatory_clauses"] = [{"required": True, "source_grounding": "verified",
             "clause_type": "employment_constraint", "source_spans": [{"source_field": "description", "text": quote}]}]
+    met_note = "English is recorded as C1. Source requirement: English at least B2"
+    if with_met_source:
+        quote = "English at least B2"
+        unranked_snapshot["description"] += "\nRequirements:\n" + quote
+        unranked_snapshot["language_requirements"] = [{
+            "language": "English", "requirement_type": "required", "extraction_status": "complete",
+            "expected_level": "b2", "evidence": [{"source_field": "description", "text": quote}],
+        }]
     top_snapshot = {
         "job_url": "https://example.com/top-1",
         "canonical_job_identity": "fp-top-1",
@@ -6900,7 +6913,7 @@ def test_execute_manual_cv_generation_unranked_preserves_artifacts_and_handles_p
             "check_errors": [],
             "pdf_status": "accepted",
             "input_fingerprint": "wf-fp-1",
-            "application_requirements": ["No degree grade is recorded. Do not invent one."] + ([clearance_note] if with_required_source else []),
+            "application_requirements": ["No degree grade is recorded. Do not invent one."] + ([clearance_note] if with_required_source else []) + ([met_note] if with_met_source else []),
             "render_acceptance": {
                 "render_status": "pass",
                 "renderer_status": "rendered",
@@ -6946,8 +6959,13 @@ def test_execute_manual_cv_generation_unranked_preserves_artifacts_and_handles_p
         assert v1["quality_warnings"]["application_requirements"] == ([clearance_note] if with_required_source else [])
         assert v1["quality_warnings"]["application_informational_warnings"] == [
             "No degree grade is recorded. Do not invent one.",
-        ]
+        ] + (["English C1 meets B2. Source requirement: English at least B2"] if with_met_source else [])
         assert v1["quality_warnings"]["application_requirement_assessments"][0]["classification"] == "informational"
+        if with_met_source:
+            met_assessments = [row for row in v1["quality_warnings"]["application_requirement_assessments"]
+                               if row["reason"] == "verified_candidate_requirement_met"]
+            assert len(met_assessments) == 1
+            assert met_assessments[0]["candidate_proof"]["candidate_evidence_ids"] == ["lang-en"]
         assert v1["manual_selection"]["selected"] is True
         assert v1["manual_selection"]["unranked"] is True
         assert v1["manual_selection"]["ai_score"] is None

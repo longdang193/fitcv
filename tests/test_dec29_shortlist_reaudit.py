@@ -491,3 +491,147 @@ def test_bounded_preferred_fields_preserve_real_lists_without_other_required_sco
     for row in admitted:
         i = int(row["job_url"].split("-")[-1])
         assert row["coverage"]["states"][0]["state"] == examples[i][1]
+
+
+def test_verified_enrollment_generic_qualification_alias_is_not_a_second_root():
+    text = "Eingeschriebener Student (Universit\u00e4t oder Hochschule)"
+    wording = "Eingeschriebener Student an einer Universit\u00e4t oder Hochschule"
+    clause = _clause("edu-1", wording, clause_type="education", source_spans=[
+        {"source_field": "description", "text": text, "start": 0, "end": len(text)}])
+    job = _job("enroll-generic-alias", "Intern", [clause], description_cleaned=text,
+               education=[wording], qualifications=[wording])
+    admitted, _ = _run(_profile(), [job])
+    assert [(s["state"], s["occurrence_id"]) for s in admitted[0]["coverage"]["states"]] == [("S", "edu-1")]
+    job["qualifications"] = [{"occurrence_id": "independent", "value": wording,
+                              "qualifiers": {"minimum_semester": 3}}]
+    assert len(build_requirement_occurrences(job)) == 2
+
+
+@pytest.mark.parametrize(("quote", "wording", "qualifiers"), [
+    ("Startdatum: fr\u00fchestens ab 15.02.2027", "Start fr\u00fchestens am 15.02.2027", {}),
+    ("Dauer: 6 Monate", "Internship duration of 6 months", {"duration": {"months": 6, "comparator": "eq"}}),
+    ("Arbeitszeit: Vollzeit", "Full-time working hours", {}),
+])
+def test_legacy_job_label_paraphrases_stay_advisory(quote, wording, qualifiers):
+    clause = _clause("cond", wording, clause_type="employment_constraint", qualifiers=qualifiers, source_spans=[
+        {"source_field": "description", "text": quote, "start": 0, "end": len(quote)}])
+    job = _job("label", "Intern", [clause], description_cleaned=quote)
+    admitted, _ = _run(_profile(), [job])
+    state = admitted[0]["coverage"]["states"][0]
+    assert state["category"] == "job_condition" and state["candidate_availability"] == "unknown"
+    # Exact same quoted label may not erase an independent candidate-availability statement.
+    job["mandatory_clauses"][0]["value"] = wording + " and candidate must be available"
+    admitted, _ = _run(_profile(), [job])
+    assert admitted[0]["coverage"]["states"][0]["category"] == "required"
+
+
+def test_current_business_analytics_field_attests_exact_named_enrollment_option():
+    profile = _profile()
+    profile["education"][0]["field"] = "Operations Research and Business Analytics"
+    source = ("Du bist in Wirtschaftsinformatik, Business Analytics, "
+              "Data Science oder einem vergleichbaren Studiengang eingeschrieben.")
+    wording = ("Eingeschrieben in Wirtschaftsinformatik, Business Analytics, "
+               "Data Science oder einem vergleichbaren Studiengang")
+
+    def c(oid, text, quote, **extra):
+        start = source.index(quote)
+        return _clause(oid, text, clause_type="education", source_spans=[
+            {"source_field": "description", "text": quote, "start": start, "end": start+len(quote)}], **extra)
+
+    plain = _job("field-plain", "Intern", [c("education", wording, source)], description_cleaned=source)
+    options = ["Wirtschaftsinformatik", "Business Analytics", "Data Science", "einem vergleichbaren Studiengang"]
+    children = [c(f"leaf-{i}", f"Eingeschrieben in {x}", x, compound_child=True) for i, x in enumerate(options)]
+    compound = _job("field-or", "Intern", [c("education", wording, source, compound_operator="OR",
+                    child_occurrence_ids=[f"leaf-{i}" for i in range(len(options))]), *children],
+                    description_cleaned=source)
+    admitted, _ = _run(profile, [plain, compound])
+    by_url = {j["job_url"]: j for j in admitted}
+    assert by_url["field-plain"]["coverage"]["required"]["supported"] == 1
+    assert by_url["field-or"]["coverage"]["required"]["supported"] == 1
+    states = {row["occurrence_id"]: row for row in by_url["field-or"]["coverage"]["states"]}
+    assert states["education"]["satisfying_child_ids"] == ["leaf-1"]
+    assert {row["occurrence_id"] for row in by_url["field-or"]["stage5_evidence"]
+            if row.get("evidence_role") == "education_enrollment"} == {"leaf-1"}
+    # No support from an inactive degree, a field substring, a comparable-field
+    # inference, or a clipped source describing minimum remaining enrollment.
+    unrelated = deepcopy(profile)
+    unrelated["education"][0]["field"] = "Business Analytics Management"
+    admitted, _ = _run(unrelated, [plain])
+    assert admitted[0]["coverage"]["required"]["supported"] == 0
+    plain["description_cleaned"] = source.rstrip(".") + " und zwar mindestens noch zwei Semester."
+    plain["mandatory_clauses"][0]["source_spans"][0].update(text=source.rstrip("."), end=len(source)-1)
+    admitted, _ = _run(profile, [plain])
+    assert admitted[0]["coverage"]["required"]["supported"] == 0
+    # Commas alone cannot turn multiple mandatory disciplines into alternatives.
+    ambiguous = "Du bist in Business Analytics, Data Science eingeschrieben."
+    plain["description_cleaned"] = ambiguous
+    plain["mandatory_clauses"][0].update(value="Eingeschrieben in Business Analytics, Data Science",
+        source_spans=[{"source_field": "description", "text": ambiguous, "start": 0, "end": len(ambiguous)}])
+    admitted, _ = _run(profile, [plain])
+    assert admitted[0]["coverage"]["required"]["supported"] == 0
+
+
+def test_verified_deterministic_v1_mandatory_fallback_and_flat_qualification_share_one_root():
+    from hashlib import sha256
+    quote = "Strong interest in Generative AI"
+    clause = {"clause_id": sha256(f"mandatory\0{quote}".encode()).hexdigest()[:16],
+              "clause_type": "mandatory", "value": quote, "required": True,
+              "source_grounding": "verified",
+              "source_spans": [{"source_field": "description", "text": quote, "start": 0, "end": len(quote)}]}
+    job = _job("generic-projection", "Intern", [clause], description_cleaned=quote, qualifications=[quote])
+    assert len(build_requirement_occurrences(job)) == 1
+    # A repeated phrase at a distinct source occurrence is not uniquely linked.
+    job["description_cleaned"] += "\n" + quote
+    assert len(build_requirement_occurrences(job)) == 2
+
+
+@pytest.mark.parametrize(("quote", "continuation", "expected"), [
+    ("In Business Analytics eingeschrieben", "sein ist nicht erforderlich.", "U"),
+    ("Eingeschrieben in Business Analytics", "ist von Vorteil.", "U"),
+    ("Du bist in Business Analytics eingeschrieben", "aber ab sofort auch Vollzeit verf\u00fcgbar.", "U"),
+    ("Du bist in Business Analytics eingeschrieben", "sowie mindestens zwei weitere Semester.", "U"),
+    ("Eingeschrieben in Business Analytics", "w\u00e4re w\u00fcnschenswert.", "U"),
+    ("Eingeschrieben in Business Analytics", "nicht erforderlich.", "U"),
+    ("Eingeschrieben in Business Analytics", "von Vorteil.", "U"),
+    ("Currently enrolled university student", "is not required.", "U"),
+    ("Du bist in Business Analytics eingeschrieben", "- SQL-Kenntnisse", "S"),
+    ("Du bist in Business Analytics eingeschrieben", "Deine Aufgaben:", "S"),
+    ("Du bist in Business Analytics eingeschrieben", "", "S"),
+])
+def test_field_enrollment_wrapped_scope_remains_complete(quote, continuation, expected):
+    profile = _profile()
+    profile["education"][0]["field"] = "Operations Research and Business Analytics"
+    source = quote + ("\n" + continuation if continuation else "")
+    clause = _clause("edu", quote, clause_type="education", source_spans=[
+        {"source_field": "description", "text": quote, "start": 0, "end": len(quote)}])
+    admitted, _ = _run(profile, [_job("field-wrap", "Intern", [clause], description_cleaned=source)])
+    assert admitted[0]["coverage"]["states"][0]["state"] == expected
+
+
+def test_preferred_field_enrollment_heading_keeps_core_unknown():
+    profile = _profile()
+    profile["education"][0]["field"] = "Business Analytics"
+    quote = "Eingeschrieben in Business Analytics"
+    prefix = "Bevorzugt:\n- "
+    clause = _clause("edu", quote, clause_type="education", source_spans=[
+        {"source_field": "description", "text": quote, "start": len(prefix), "end": len(prefix)+len(quote)}])
+    admitted, _ = _run(profile, [_job("field-pref", "Intern", [clause], description_cleaned=prefix+quote)])
+    assert admitted[0]["coverage"]["states"][0]["state"] == "U"
+
+
+@pytest.mark.parametrize(("quote", "wording", "prefix", "suffix", "expected"), [
+    ("Dauer: 6 Monate", "Praktikumsdauer von 6 Monaten", "", "\nlang muss der Bewerber verf\u00fcgbar sein.", "required"),
+    ("Startdatum: fr\u00fchestens ab 15.02.2027", "Start fr\u00fchestens am 15.02.2027",
+     "", "\naber bereits im Januar verf\u00fcgbar sein.", "required"),
+    ("Dauer: 6 Monate", "Praktikumsdauer von 6 Monaten", "Bevorzugt:\n- ", "", "required"),
+    ("Dauer: 6 Monate", "Praktikumsdauer von 6 Monaten", "", "\nm\u00f6glich.", "required"),
+    ("Dauer: 6 Monate", "Praktikumsdauer von 6 Monaten", "", "\n- SQL-Kenntnisse", "job_condition"),
+    ("Startdatum: fr\u00fchestens ab 15.02.2027", "Start fr\u00fchestens am 15.02.2027",
+     "", "", "job_condition"),
+])
+def test_legacy_job_labels_require_complete_nonoptional_source_scope(quote, wording, prefix, suffix, expected):
+    clause = _clause("cond", wording, clause_type="employment_constraint", source_spans=[
+        {"source_field": "description", "text": quote, "start": len(prefix), "end": len(prefix)+len(quote)}])
+    job = _job("label-wrap", "Intern", [clause], description_cleaned=prefix+quote+suffix)
+    admitted, _ = _run(_profile(), [job])
+    assert admitted[0]["coverage"]["states"][0]["category"] == expected

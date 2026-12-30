@@ -9,6 +9,8 @@ from collections import Counter, defaultdict
 from typing import Any, Callable, Iterable, Iterator, Mapping
 
 from fitcv.contracts import (
+    SHORTLIST_PROOF_RETRIEVAL_MODE,
+    SHORTLIST_SEMANTIC_DEFERRED_REASON,
     SHORTLIST_REQUIREMENT_CONTRACT_VERSION,
     RequirementOccurrence,
     build_coverage_fingerprints,
@@ -17,6 +19,7 @@ from fitcv.contracts import (
 )
 
 from fitcv.requirement_source_blocks import SOURCE_ATTESTED_SCOPE_REVISION, source_attested_skill_mode
+from fitcv.ranking import junior_training_track_context, training_track_ranking_context
 from fitcv.shortlist_structural_proof import project_job_conditions
 from fitcv.shortlist_non_core import (
     project_ranking_language_scope,
@@ -27,7 +30,7 @@ from fitcv.shortlist_non_core import (
 COVERAGE_STATES = frozenset({"S", "P", "E", "U"})
 ADMISSION_CAPACITY = 50
 DEFAULT_MAX_ASSESSMENT_ATTEMPTS = 2
-SHORTLIST_POLICY_VERSION = "shortlist_policy_v6"
+SHORTLIST_POLICY_VERSION = "shortlist_policy_v7"
 SUPPORT_TIER_LABELS = {
     0: "positive_support",
     1: "unresolved",
@@ -1753,11 +1756,7 @@ _FALLBACK_TITLE_ALIASES = (
     (r"\bstrategie\b", "strategy"),
     (r"\bprozessoptimierung\b", "process improvement"),
 )
-_TRAINING_TRACK_TITLE = re.compile(
-    r"\b(?:abiturientenprogramm|fos[- ]praktik\w*|dualer?\s+student\w*|"
-    r"duales studium|berufsbegleitende\w*[: ]+r?\s*student\w*|"
-    r"werde fachinformatiker\w*|ausbildung zum|ausbildung zur)\b", re.IGNORECASE,
-)
+
 
 
 def _fallback_title_text(title: str) -> str:
@@ -1810,19 +1809,17 @@ def _shortlist_fallback_context(
     tokens = Counter(token for value in concrete_terms for token in set(re.findall(r"[^\W_]+", value)))
     target_tokens = set(re.findall(r"[^\W_]+", " ".join([target_role, *sorted(target_families)]).casefold()))
     stop = {"and", "the", "for", "with", "from", "und", "der", "die", "das", "microsoft", "google", "skills", "work", "working"}
-    title_tokens = {word for word, count in tokens.items() if count >= 2} | target_tokens
-    title_tokens = {word for word in title_tokens if (len(word) >= 3 or word in {"ai", "ml", "bi", "ki"}) and word not in stop}
+    def significant(words: Iterable[str]) -> set[str]:
+        return {word for word in words if (len(word) >= 3 or word in {"ai", "ml", "bi", "ki"}) and word not in stop}
+    title_tokens = significant({word for word, count in tokens.items() if count >= 2} | target_tokens)
+    target_tokens = significant(target_tokens)
     return {
         "policy": policy, "role": role, "target_families": target_families,
         "related_families": related_families, "historical_families": historical_families,
         "pattern": _raw_profile_pattern(lexical_terms, limit=512), "title_tokens": title_tokens,
+        "target_title_tokens": target_tokens,
         "bilingual_skill_aliases": bilingual,
-        # A school-leaver or new-degree training track is lower relevance to
-        # an already tertiary-educated candidate targeting a junior job. This
-        # is deliberately a soft signal, never an eligibility gate.
-        "prioritize_junior_work": bool(target_families) and str(preferences.get("seniority_target") or "").casefold() == "junior"
-        and any(re.search(r"\b(?:bachelor|master|phd|doctorate)\b", str(row.get("degree") or ""), re.IGNORECASE)
-                for row in profile.get("education") or [] if isinstance(row, Mapping)),
+        "training_track_candidate_context": junior_training_track_context(profile),
         "config": dict(config),
     }
 
@@ -1868,16 +1865,17 @@ def _shortlist_fallback_signals(row: Mapping[str, Any], context: Mapping[str, An
             for target in context["target_families"]
         ):
             role_fit = 0.65
-    # Raw overlap is deliberately weaker than role/title fit, scoped overlaps
-    # and verified positive evidence. Unknown states are not negative evidence.
-    # Non-descriptive postings (e.g. open-ended internship titles) can still
-    # have a meaningful enriched family. Require more than a generic single word.
-    family_signal = 0.8 if len(family_hits) >= 2 else 0.0
-    title_signal = max(min(1.0, len(title_hits) / 3), family_signal)
+    # Generic history/skill words (e.g. quality + assurance) are weak
+    # relevance, not a role match. Use them only as corroborated title context;
+    # never let arbitrary family words substitute for a declared target role.
+    corroborated = bool(role_fit or scope_hits or raw_hits or positive or preferred_positive)
+    target_title_hits = set(title_hits) & context["target_title_tokens"]
+    target_signal = min(1.0, len(target_title_hits) / 3) if corroborated or len(target_title_hits) >= 2 else 0.0
+    family_signal = 0.8 if corroborated and len(family_hits) >= 2 else 0.0
+    title_signal = max(target_signal, min(1.0, len(title_hits) / 3) if corroborated else 0.0, family_signal)
     role_or_title = max(role_fit, 0.7 * title_signal)
-    training_track_penalty = 0.28 if context.get("prioritize_junior_work") and (
-        _TRAINING_TRACK_TITLE.search(title) or re.search(r"\b(?:duales studium|berufsausbildung)\b", str(row.get("contract_type") or ""), re.IGNORECASE)
-    ) else 0.0
+    pathway = training_track_ranking_context(row, context.get("training_track_candidate_context"))
+    training_track_penalty = 0.28 if pathway else 0.0
     score = (
         0.40 * role_or_title + 0.12 * title_signal
         + 0.20 * min(1.0, len(scope_hits) / 4)
@@ -1889,6 +1887,7 @@ def _shortlist_fallback_signals(row: Mapping[str, Any], context: Mapping[str, An
     return {
         "score": round(score, 6), "role_fit": role_fit, "job_family": family, "title_family": title_family,
         "title_terms": title_hits, "family_terms": family_hits, "inferred_family": inferred_family,
+        "target_title_terms": sorted(target_title_hits), "relevance_corroborated": corroborated,
         "scoped_matched_skills": sorted(scope_hits), "raw_matched_skills": sorted(raw_hits),
         "observed_core_support_weight": positive,
         "training_track_penalty": training_track_penalty,
@@ -1900,8 +1899,15 @@ def _degraded_shortlist_selection(rows: list[dict[str, Any]]) -> dict[str, Any]:
     high_unknown_count = 0
     for row in rows:
         provenance = row.get("semantic_retrieval_provenance") or {}
-        if isinstance(provenance, Mapping) and provenance.get("requested_enabled") and (not provenance.get("enabled") or provenance.get("lexical_fallback_channels")):
-            semantic_fallback_count += 1
+        if isinstance(provenance, Mapping) and provenance.get("requested_enabled"):
+            intentionally_deferred = (
+                provenance.get("execution_mode") == SHORTLIST_PROOF_RETRIEVAL_MODE
+                and provenance.get("disabled_reason") == SHORTLIST_SEMANTIC_DEFERRED_REASON
+                and not provenance.get("refreshable_degradation")
+                and not provenance.get("lexical_fallback_channels")
+            )
+            if not intentionally_deferred and (not provenance.get("enabled") or provenance.get("lexical_fallback_channels")):
+                semantic_fallback_count += 1
         coverage = row.get("coverage") or row.get("coverage_summary") or {}
         core_metrics = [coverage.get(category) or {} for category in ("required", "duties")]
         total = sum(int(metric.get("total") or 0) for metric in core_metrics)

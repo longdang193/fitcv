@@ -26,6 +26,8 @@ $selected_evidence
 ## Evidence selection summary
 $evidence_selection_summary
 
+Each selected evidence row's field_groups maps a field name to the exact original value in the requirement context's evidence_field_groups table. These values belong to that evidence row only; they do not imply shared support or qualifier decisions. All evidence IDs and row-specific proof decisions remain separate.
+
 ## Job requirement context
 $requirement_context
 

@@ -7,7 +7,7 @@ from dataclasses import dataclass
 _BULLET = re.compile(r"^\s*(?:[-*\u2022\u25aa\u25cf]|\d+[.)])\s*")
 _OPTIONAL_HEADING = re.compile(
     r"(?:preferred|optional|desirable|desired|nice[ -]to[ -]have|not required|not necessary|"
-    r"w\u00fcnschenswert(?:e)?|idealerweise|von vorteil|nicht erforderlich|keine voraussetzung)"
+    r"w\u00fcnschenswert(?:e)?|bevorzugt(?:e|en|er)?|idealerweise|von vorteil|nicht erforderlich|keine voraussetzung)"
     r"(?:\s+(?:qualifications|requirements|skills|experience|kenntnisse|qualifikationen|anforderungen))?"
     r"(?:\s*\(optional\))?\s*:?", re.I,
 )
@@ -18,10 +18,10 @@ _CONTINUATION = re.compile(
     r"experience|erfahrung|proficiency|kenntnisse|advanced|professional|fortgeschritten\w*|"
     r"at least|minimum|mindestens|for|f\u00fcr|must|muss|m\u00fcssen|you must|du musst|sie m\u00fcssen|"
     r"required|erforderlich|optional|preferred|ideally|idealerweise|available|availability|verf\u00fcgbar|verf\u00fcgbarkeit|"
-    r"through|until|bis|remaining|noch)\b)", re.I,
+    r"through|until|bis|remaining|noch|lang|aber|m\u00f6glich|sein|w\u00e4re|von vorteil|bevorzugt)\b)", re.I,
 )
 _SECTION_HEADING = re.compile(r"(?:experience|skills|qualifications|requirements|erfahrung|kenntnisse|qualifikationen|anforderungen)\s*:", re.I)
-_POST_NEGATION = re.compile(r"^(?:(?:is|are) )?(?:not required|not necessary|nicht erforderlich)\b", re.I)
+_POST_NEGATION = re.compile(r"^(?:(?:is|are|ist|sind|sein ist) )?(?:not required|not necessary|nicht erforderlich)\b", re.I)
 
 
 def strip_source_bullet(text: str) -> str:

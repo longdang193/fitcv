@@ -3622,7 +3622,7 @@ def test_get_runs_list_reconciles_orphaned_running_run_when_queue_job_missing() 
         "items": [running], "total": 1, "active_count": 1, "archived_count": 0
     }
     app.state.run_store.get_run_detail_fn = lambda _run_id: None
-    with patch("fitcv_cp.app.get_run", return_value=failed), \
+    with patch("fitcv_cp.app.get_run_metadata", return_value=failed), \
          patch("fitcv_cp.app.update_run_status") as mock_update_status, \
          patch("fitcv_cp.app.append_event"), \
          patch("fitcv_cp.app.get_queue_job_status", return_value="missing"):
@@ -14653,7 +14653,7 @@ def test_admin_stop_queued_run_returns_json():
     @proves run_lifecycle_controls.cancel-queued-runs-directly-from-the-queue-via-rq
     """
     run = _make_run_mock(status="queued")
-    with patch("fitcv_cp.app.get_run", return_value=run), \
+    with patch("fitcv_cp.app.get_run_metadata", return_value=run), \
          patch("fitcv_cp.app.cancel_queued_run", return_value=True), \
          patch("fitcv_cp.app.request_run_cancel") as mock_request_cancel, \
          patch("fitcv_cp.app.append_event") as mock_append_event:
@@ -14667,7 +14667,7 @@ def test_admin_stop_queued_run_returns_json():
 def test_admin_stop_queued_run_without_worker_claim_marks_cancelled() -> None:
     run = _make_run_mock(status="queued")
     run.started_at = None
-    with patch("fitcv_cp.app.get_run", return_value=run), \
+    with patch("fitcv_cp.app.get_run_metadata", return_value=run), \
          patch("fitcv_cp.app.cancel_queued_run", return_value=False), \
          patch("fitcv_cp.app.request_run_cancel") as mock_request_cancel, \
          patch("fitcv_cp.app.append_event") as mock_append_event:
@@ -14684,7 +14684,7 @@ def test_admin_stop_claimed_run_falls_back_to_cancelling() -> None:
 
     run = _make_run_mock(status="queued")
     run.started_at = datetime.datetime.now(datetime.timezone.utc)
-    with patch("fitcv_cp.app.get_run", return_value=run), \
+    with patch("fitcv_cp.app.get_run_metadata", return_value=run), \
          patch("fitcv_cp.app.cancel_queued_run", return_value=False), \
          patch("fitcv_cp.app.request_run_cancel") as mock_request_cancel, \
          patch("fitcv_cp.app.append_event") as mock_append_event:
@@ -14697,7 +14697,7 @@ def test_admin_stop_claimed_run_falls_back_to_cancelling() -> None:
 
 def test_admin_stop_succeeded_run_returns_409():
     run = _make_run_mock(status="succeeded")
-    with patch("fitcv_cp.app.get_run", return_value=run):
+    with patch("fitcv_cp.app.get_run_metadata", return_value=run):
         resp = TestClient(_app()).post("/admin/runs/run-lifecycle-1/stop")
     assert resp.status_code == 409
 
@@ -14705,7 +14705,7 @@ def test_admin_stop_succeeded_run_returns_409():
 def test_admin_stop_awaiting_continue_run_returns_cancelled() -> None:
     """@proves run_lifecycle_controls.direct-cancellation-of-paused-manual-runs-in-awaiting-continue"""
     run = _make_run_mock(status="awaiting_continue")
-    with patch("fitcv_cp.app.get_run", return_value=run), \
+    with patch("fitcv_cp.app.get_run_metadata", return_value=run), \
          patch("fitcv_cp.app.update_run_status") as mock_update_status, \
          patch("fitcv_cp.app.append_event") as mock_append_event:
         resp = TestClient(_app()).post("/admin/runs/run-lifecycle-1/stop")
@@ -14726,7 +14726,7 @@ def test_admin_repair_cancellation_stale_run_returns_cancelled() -> None:
     run = _make_run_mock(status="cancelling")
     run.started_at = None
     run.finished_at = None
-    with patch("fitcv_cp.app.get_run", return_value=run), \
+    with patch("fitcv_cp.app.get_run_metadata", return_value=run), \
          patch("fitcv_cp.app.update_run_status") as mock_update_status, \
          patch("fitcv_cp.app.append_event"):
         resp = TestClient(_app()).post("/admin/runs/run-lifecycle-1/repair-cancellation")
@@ -14744,7 +14744,7 @@ def test_admin_repair_cancellation_started_stale_run_returns_cancelled() -> None
     run.started_at = now - datetime.timedelta(minutes=15)
     run.cancel_requested_at = now - datetime.timedelta(minutes=5)
     run.finished_at = None
-    with patch("fitcv_cp.app.get_run", return_value=run), \
+    with patch("fitcv_cp.app.get_run_metadata", return_value=run), \
          patch("fitcv_cp.app.update_run_status") as mock_update_status, \
          patch("fitcv_cp.app.append_event"):
         resp = TestClient(_app()).post("/admin/runs/run-lifecycle-1/repair-cancellation")
@@ -14756,7 +14756,7 @@ def test_admin_repair_cancellation_started_stale_run_returns_cancelled() -> None
 def test_admin_repair_cancellation_running_run_returns_409() -> None:
     """@proves run_lifecycle_controls.stale-cancellation-repair-endpoint"""
     run = _make_run_mock(status="running")
-    with patch("fitcv_cp.app.get_run", return_value=run):
+    with patch("fitcv_cp.app.get_run_metadata", return_value=run):
         resp = TestClient(_app()).post("/admin/runs/run-lifecycle-1/repair-cancellation")
     assert resp.status_code == 409
 
@@ -14764,7 +14764,7 @@ def test_admin_repair_cancellation_running_run_returns_409() -> None:
 def test_admin_archive_succeeded_run_returns_json():
     """@proves run_lifecycle_controls.archive-and-unarchive-terminal-runs"""
     run = _make_run_mock(status="succeeded")
-    with patch("fitcv_cp.app.get_run", return_value=run), \
+    with patch("fitcv_cp.app.get_run_metadata", return_value=run), \
          patch("fitcv_cp.app.archive_run"), \
          patch("fitcv_cp.app.append_event"):
         resp = TestClient(_app()).post("/admin/runs/run-lifecycle-1/archive")
@@ -14773,7 +14773,7 @@ def test_admin_archive_succeeded_run_returns_json():
 
 def test_admin_archive_running_run_returns_409():
     run = _make_run_mock(status="running")
-    with patch("fitcv_cp.app.get_run", return_value=run):
+    with patch("fitcv_cp.app.get_run_metadata", return_value=run):
         resp = TestClient(_app()).post("/admin/runs/run-lifecycle-1/archive")
     assert resp.status_code == 409
 
@@ -14782,7 +14782,7 @@ def test_admin_unarchive_archived_run_returns_json():
     """@proves run_lifecycle_controls.archive-and-unarchive-terminal-runs"""
     import datetime
     run = _make_run_mock(status="succeeded", archived_at=datetime.datetime.now(datetime.timezone.utc))
-    with patch("fitcv_cp.app.get_run", return_value=run), \
+    with patch("fitcv_cp.app.get_run_metadata", return_value=run), \
          patch("fitcv_cp.app.unarchive_run"), \
          patch("fitcv_cp.app.append_event"):
         resp = TestClient(_app()).post("/admin/runs/run-lifecycle-1/unarchive")
@@ -14791,7 +14791,7 @@ def test_admin_unarchive_archived_run_returns_json():
 
 def test_admin_unarchive_non_archived_run_returns_409():
     run = _make_run_mock(status="succeeded", archived_at=None)
-    with patch("fitcv_cp.app.get_run", return_value=run):
+    with patch("fitcv_cp.app.get_run_metadata", return_value=run):
         resp = TestClient(_app()).post("/admin/runs/run-lifecycle-1/unarchive")
     assert resp.status_code == 409
 
@@ -14806,7 +14806,7 @@ def test_admin_bulk_cancel_mixed_eligibility_returns_processed_and_skipped_summa
     def _get_run(run_id, *args, **kwargs):
         return {"run-bulk-1": run1, "run-bulk-2": run2}.get(run_id)
 
-    with patch("fitcv_cp.app.get_run", side_effect=_get_run), \
+    with patch("fitcv_cp.app.get_run_metadata", side_effect=_get_run), \
          patch("fitcv_cp.app.cancel_queued_run", return_value=False), \
          patch("fitcv_cp.app.request_run_cancel") as mock_request_cancel, \
          patch("fitcv_cp.app.append_event") as mock_append_event:
@@ -14833,7 +14833,7 @@ def test_admin_bulk_cancel_awaiting_continue_run_directly_cancels():
     """
     run = _make_full_run_mock(status="awaiting_continue", run_id="run-bulk-awaiting")
 
-    with patch("fitcv_cp.app.get_run", return_value=run), \
+    with patch("fitcv_cp.app.get_run_metadata", return_value=run), \
          patch("fitcv_cp.app.update_run_status") as mock_update_status, \
          patch("fitcv_cp.app.request_run_cancel") as mock_request_cancel, \
          patch("fitcv_cp.app.append_event") as mock_append_event:
@@ -14860,7 +14860,7 @@ def test_admin_bulk_archive_terminal_runs_only():
     def _get_run(run_id, *args, **kwargs):
         return {"run-archive-1": run1, "run-archive-2": run2}.get(run_id)
 
-    with patch("fitcv_cp.app.get_run", side_effect=_get_run), \
+    with patch("fitcv_cp.app.get_run_metadata", side_effect=_get_run), \
          patch("fitcv_cp.app.archive_run") as mock_archive_run, \
          patch("fitcv_cp.app.append_event") as mock_append_event:
         resp = TestClient(_app()).post(
@@ -14892,7 +14892,7 @@ def test_admin_bulk_unarchive_archived_runs_only():
     def _get_run(run_id, *args, **kwargs):
         return {"run-unarchive-1": run1, "run-unarchive-2": run2}.get(run_id)
 
-    with patch("fitcv_cp.app.get_run", side_effect=_get_run), \
+    with patch("fitcv_cp.app.get_run_metadata", side_effect=_get_run), \
          patch("fitcv_cp.app.unarchive_run") as mock_unarchive_run, \
          patch("fitcv_cp.app.append_event") as mock_append_event:
         resp = TestClient(_app()).post(
@@ -14933,7 +14933,7 @@ def test_admin_bulk_lifecycle_rejects_unknown_run_ids():
 
 def test_admin_bulk_archive_replays_without_duplicate_mutation_or_events():
     run = _make_full_run_mock(status="succeeded", run_id="run-archive-replay")
-    with patch("fitcv_cp.app.get_run", return_value=run), \
+    with patch("fitcv_cp.app.get_run_metadata", return_value=run), \
          patch("fitcv_cp.app.archive_run") as mock_archive_run, \
          patch("fitcv_cp.app.append_event") as mock_append_event:
         client = TestClient(_app())

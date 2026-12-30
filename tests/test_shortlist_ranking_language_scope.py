@@ -292,3 +292,79 @@ def test_exact_language_witness_with_optional_terminal_period(factor_quote, clau
     assert coverage["required"]["total"] == 1
     assert len(coverage["ranking_only_language"][0]["occurrences"]) == 2
     assert coverage["ranking_only_language"][0]["truth"] == "met"
+
+
+@pytest.mark.parametrize(("source", "quote", "wording", "expected"), [
+    ("Du hast sehr gute Deutschkenntnisse (mind. C1) in Wort und Schrift",
+     "sehr gute Deutschkenntnisse (mind. C1) in Wort und Schrift",
+     "Sehr gute Deutschkenntnisse mindestens auf C1-Niveau in Wort und Schrift", "c1"),
+    ("F\u00fcr die T\u00e4tigkeit im Verkauf sind gute Deutschkenntnisse (mindestens Sprachniveau B1) erforderlich, "
+     "um eine reibungslose Kommunikation mit Kund:innen sicherzustellen.",
+     "gute Deutschkenntnisse (mindestens Sprachniveau B1) erforderlich",
+     "Gute Deutschkenntnisse mindestens auf Sprachniveau B1", "b1"),
+])
+def test_real_german_proficiency_grammar_does_not_duplicate_ranking_core(source, quote, wording, expected):
+    job = _attach_factor({
+        "job_url": "https://example.test/jobs/german-context",
+        "description_cleaned": source,
+        "mandatory_clauses": [_clause(quote, source, wording=wording)],
+        "language_requirements": [_language("German", expected, quote)],
+    }, "b1")
+    coverage = _coverage(job)
+    assert coverage["required"]["total"] == 0
+    assert len(coverage["ranking_only_language"][0]["occurrences"]) == 2
+
+
+def test_separate_required_english_and_preferred_german_same_clause():
+    required = "Fluency in written and spoken English"
+    preferred = "German language skills as an advantage"
+    source = f"{required}, with {preferred}"
+    job = _attach_factor({
+        "job_url": "https://example.test/jobs/english",
+        "description_cleaned": source,
+        "mandatory_clauses": [_clause(required, source)],
+        "language_requirements": [_language("English", "unspecified", required),
+                                  _language("German", "unspecified", preferred, "preferred")],
+    }, capabilities=[{"language": "English", "level": "c1"}, {"language": "German", "level": "b1"}])
+    coverage = _coverage(job)
+    assert coverage["required"]["total"] == coverage["preferred"]["total"] == 0
+    assert {(g["language"], g["requirement_type"]) for g in coverage["ranking_only_language"]} == {
+        ("English", "required"), ("German", "preferred")}
+    # An additional technical qualification may not be erased by that scope adapter.
+    job["description_cleaned"] += " and Python is required"
+    _attach_factor(job)
+    assert _coverage(job)["required"]["total"] > 0
+
+
+def test_shared_language_only_clause_delegates_both_frozen_factors_but_not_partial_witness():
+    quote = "Sehr gute Deutsch- und Englischkenntnisse"
+    job = _attach_factor({
+        "job_url": "https://example.test/jobs/shared",
+        "description_cleaned": quote,
+        "mandatory_clauses": [_clause(quote, quote)],
+        "language_requirements": [_language("German", "unspecified", quote),
+                                  _language("English", "unspecified", quote)],
+    }, capabilities=[{"language": "English", "level": "c1"}, {"language": "German", "level": "b1"}])
+    coverage = _coverage(job)
+    assert coverage["required"]["total"] == 0
+    assert {g["language"] for g in coverage["ranking_only_language"]} == {"German", "English"}
+    assert all(any(o["occurrence_id"] == "lang-1" for o in g["occurrences"])
+               for g in coverage["ranking_only_language"])
+    job["language_requirements"].pop()
+    _attach_factor(job)
+    assert next(row for row in _coverage(job)["states"] if row["occurrence_id"] == "lang-1")["category"] == "required"
+
+
+@pytest.mark.parametrize(("quote", "wording", "languages"), [
+    ("Fluent German and English", "Fluent German", ["German"]),
+    ("Fluent German and English and Spanish", "Fluent German and English", ["German", "English"]),
+])
+def test_shared_witness_cannot_delegate_a_truncated_typed_language_clause(quote, wording, languages):
+    job = _attach_factor({
+        "job_url": "https://example.test/jobs/partial-language",
+        "description_cleaned": quote,
+        "mandatory_clauses": [_clause(quote, quote, wording=wording)],
+        "language_requirements": [_language(name, "unspecified", quote) for name in languages],
+    })
+    state = next(row for row in _coverage(job)["states"] if row["occurrence_id"] == "lang-1")
+    assert state["category"] == "required" and state["state"] == "U"

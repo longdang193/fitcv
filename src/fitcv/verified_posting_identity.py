@@ -275,8 +275,63 @@ def _exact_copy_pair(left: Mapping[str, Any], right: Mapping[str, Any]) -> str |
     return _exact_copy_target(left, right)
 
 
+def _official_requisition_quota_key(job: Mapping[str, Any]) -> str | None:
+    """Recognize only known employer-owned posting routes and named employers.
+
+    These identities corroborate a shared quota, not an instruction to merge
+    distinct source bodies or resolve their contract and salary observations.
+    Never derive an identity from an arbitrary numeric URL suffix.
+    """
+    url = _url(job.get("apply_url"))
+    if url is None or any(
+        key.casefold() not in _TRACKING_QUERY_KEYS and not key.casefold().startswith("utm_")
+        for key, _ in parse_qsl(url.query, keep_blank_values=False)
+    ):
+        return None
+    host, path = url.hostname.casefold(), url.path.rstrip("/")
+    company = _company_legal_name(job)
+    if host == "careers.munichre.com" and company in {
+        "munich re", "münchener rückversicherungs-gesellschaft",
+    }:
+        match = re.fullmatch(r"/(?:en/job|de/stellenbeschreibung)/[^/]+/[^/]+/([0-9]+)/([0-9]{6,})", path, re.I)
+        if match:
+            return f"official-requisition:munich-re:{match.group(1)}:{match.group(2)}"
+    if company in {"provinzial konzern", "provinzial holding"}:
+        patterns = {
+            "karriere-provinzial.de": r"/stellenmarkt/details/job/[^/]+/([0-9]{6,})",
+            "karriere.provinzial.com": r"/ProvinzialHolding/job/[^/]+/([0-9]{6,})",
+        }
+        if host in patterns and (match := re.fullmatch(patterns[host], path, re.I)):
+            return f"official-requisition:provinzial:{match.group(1)}"
+    return None
+
+
+def _official_requisition_pairs(jobs: list[dict[str, Any]]) -> list[tuple[str, dict[str, Any], dict[str, Any]]]:
+    buckets: dict[str, list[dict[str, Any]]] = defaultdict(list)
+    for job in jobs:
+        if key := _official_requisition_quota_key(job):
+            buckets[key].append(job)
+    pairs = []
+    for target, bucket in buckets.items():
+        # No transitive bridges or guesses about multiple competing copies.
+        if len(bucket) != 2:
+            continue
+        left, right = sorted(bucket, key=lambda row: str(row.get("job_url") or ""))
+        a, b = (_key(job.get("source_provider")) for job in (left, right))
+        title = _key(left.get("title") or left.get("job_title"))
+        if (not a or not b or a == b or not title
+                or title != _key(right.get("title") or right.get("job_title"))
+                or not _compatible_locality(left, right) or not _compatible_mode(left, right)):
+            continue
+        # Both location and country must be positively corroborated here.
+        if not _locality(left)[1] or _locality(left)[1] != _locality(right)[1]:
+            continue
+        pairs.append((target, left, right))
+    return pairs
+
+
 def provisional_posting_conflicts(jobs: list[dict[str, Any]]) -> dict[str, dict[str, Any]]:
-    """One-to-one probable copies with conflicting source metadata.
+    """One-to-one probable copies or corroborated official requisition aliases.
 
     Do not merge records, decide which observation is true, or change screening.
     Existing exact-copy identity predicates are reused for one shortlist slot.
@@ -307,6 +362,23 @@ def provisional_posting_conflicts(jobs: list[dict[str, Any]]) -> dict[str, dict[
             "status": "possible_duplicate_conflicting_metadata",
             "source_job_urls": urls,
             "direct_posting_url": direct.get("apply_url"),
+            "conflicting_fields": conflicts,
+        }
+        for url in urls:
+            by_url[url] = summary
+    for target, left, right in _official_requisition_pairs(jobs):
+        urls = [str(row.get("job_url") or "") for row in (left, right)]
+        if not all(urls) or urls[0] == urls[1] or any(url in by_url for url in urls):
+            continue
+        conflicts = _material_metadata_conflicts(left, right)
+        group_id = hashlib.sha256("\0".join([target, *urls]).encode("utf-8")).hexdigest()[:20]
+        summary = {
+            "group_id": f"official-requisition:{group_id}",
+            "status": "possible_duplicate_conflicting_metadata" if conflicts else "verified_requisition_shared_quota",
+            "source_job_urls": urls,
+            "direct_posting_url": left.get("apply_url"),
+            "direct_posting_urls": [left.get("apply_url"), right.get("apply_url")],
+            "matching_requisition": target,
             "conflicting_fields": conflicts,
         }
         for url in urls:

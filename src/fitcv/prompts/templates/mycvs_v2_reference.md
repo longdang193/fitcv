@@ -58,7 +58,7 @@ GPA: [If relevant and available]
   : **[Issuer]**
   : **[Date]**
 
-Focus: [Verified relevant topics only; omit unsupported topics and empty line.]
+[Conditional Focus line: render `Focus:` only with verified, certificate-local topics. Omit the line entirely when allowed_topics is empty.]
 
 ## Skills
 
