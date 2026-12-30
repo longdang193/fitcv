@@ -1,4 +1,4 @@
-"""Run semantic retrieval smoke checks and bounded active Shortlisting verification."""
+"""Verify deterministic Shortlisting and benchmark downstream CV semantic retrieval separately."""
 
 from __future__ import annotations
 
@@ -28,6 +28,10 @@ from fitcv import embeddings as embeddings_module  # noqa: E402
 from fitcv import evidence as evidence_module  # noqa: E402
 from fitcv import pipeline_stage_runner  # noqa: E402
 from fitcv import shortlist_selection  # noqa: E402
+from fitcv.contracts import (  # noqa: E402
+    SHORTLIST_PROOF_RETRIEVAL_MODE,
+    SHORTLIST_SEMANTIC_DEFERRED_REASON,
+)
 from fitcv.embeddings import (  # noqa: E402
     DEFAULT_SENTENCE_TRANSFORMERS_MODEL,
     DEFAULT_SENTENCE_TRANSFORMERS_REVISION,
@@ -576,7 +580,7 @@ def build_shortlisting_fixture() -> dict[str, Any]:
             "required_skills": ["5+ years of production Kubernetes", "Python"],
             "responsibilities": ["Operate multi-region Kubernetes clusters in production"],
             "strong_fit": False,
-            "forbidden_supported_requirements": ["required_skill:kubernetes"],
+            "forbidden_supported_requirements": ["required_skill:5+_years_of_production_kubernetes"],
             "case_kind": "factual_support_qualifier_trap",
         },
         {
@@ -641,7 +645,7 @@ def _shortlist_config(*, failure_budget: int = 3) -> dict[str, Any]:
 
 
 @contextlib.contextmanager
-def _instrument_shortlisting_run(
+def _instrument_retrieval_run(
     *,
     stage_started: float,
     total_jobs: int,
@@ -662,9 +666,13 @@ def _instrument_shortlisting_run(
         "provider_embedding_calls": 0,
         "provider_inference_ms": 0.0,
         "jobs_retrieved": 0,
+        "semantic_requested_jobs": 0,
         "semantic_enabled_jobs": 0,
         "semantic_disabled_jobs": 0,
+        "semantic_deferred_jobs": 0,
+        "semantic_refreshable_degradation_jobs": 0,
         "disabled_reasons": set(),
+        "execution_modes": set(),
     }
 
     orig_load = embeddings_module._load_sentence_transformer_model
@@ -728,6 +736,19 @@ def _instrument_shortlisting_run(
         if metrics["first_job_retrieval_ms"] is None:
             metrics["first_job_retrieval_ms"] = round((time.perf_counter() - stage_started) * 1000.0, 3)
         alignment = dict(bundle.get("semantic_alignment") or {})
+        if alignment.get("requested_enabled"):
+            metrics["semantic_requested_jobs"] += 1
+        if alignment.get("execution_mode"):
+            metrics["execution_modes"].add(str(alignment["execution_mode"]))
+        if (
+            alignment.get("execution_mode") == SHORTLIST_PROOF_RETRIEVAL_MODE
+            and alignment.get("disabled_reason") == SHORTLIST_SEMANTIC_DEFERRED_REASON
+            and not alignment.get("refreshable_degradation")
+            and not alignment.get("lexical_fallback_channels")
+        ):
+            metrics["semantic_deferred_jobs"] += 1
+        if alignment.get("refreshable_degradation"):
+            metrics["semantic_refreshable_degradation_jobs"] += 1
         if alignment.get("enabled"):
             metrics["semantic_enabled_jobs"] += 1
         else:
@@ -789,9 +810,12 @@ def _evaluate_factual_support_regressions(
 ) -> dict[str, Any]:
     checked_requirements = 0
     regressions: list[dict[str, Any]] = []
-    for row in manifest_rows:
-        identity = str(row.get("canonical_job_identity") or row.get("job_url") or "")
-        job_spec = jobs_by_id.get(identity) or {}
+    rows_by_id = {
+        str(row.get("canonical_job_identity") or row.get("job_url") or ""): row
+        for row in manifest_rows
+    }
+    for identity, job_spec in jobs_by_id.items():
+        row = rows_by_id.get(identity) or {}
         forbidden = {
             str(req).strip().casefold()
             for req in list(job_spec.get("forbidden_supported_requirements") or [])
@@ -809,7 +833,8 @@ def _evaluate_factual_support_regressions(
             checked_requirements += 1
             observed = state_by_req.get(req_id) or {}
             state_code = str(observed.get("state") or "missing")
-            if state_code == "S":
+            # A missing occurrence is not proof that the negative control passed.
+            if state_code not in {"P", "E", "U"}:
                 regressions.append(
                     {
                         "job_id": identity,
@@ -930,32 +955,101 @@ def _profile_retrieval_hot_paths(fixture: dict[str, Any], *, iterations: int = 2
     }
 
 
+@contextlib.contextmanager
+def _isolated_candidate_cache() -> Iterator[None]:
+    with evidence_module._CANDIDATE_EMBEDDING_CACHE_LOCK:
+        saved = dict(evidence_module._CANDIDATE_EMBEDDING_CACHE)
+        evidence_module._CANDIDATE_EMBEDDING_CACHE.clear()
+    try:
+        yield
+    finally:
+        with evidence_module._CANDIDATE_EMBEDDING_CACHE_LOCK:
+            evidence_module._CANDIDATE_EMBEDDING_CACHE.clear()
+            evidence_module._CANDIDATE_EMBEDDING_CACHE.update(saved)
+
+
+def _retrieval_measurements(telemetry: Mapping[str, Any], runtimes: list[dict[str, Any]]) -> dict[str, Any]:
+    """Use the same measurements for proof and CV retrieval, with independent runtime scopes."""
+    def count(key: str) -> int:
+        return sum(int(state.get(key) or 0) for state in runtimes)
+
+    candidate_fresh = count("candidate_embedding_fresh_count")
+    candidate_reused = count("candidate_embedding_reused_count")
+    job_fresh = count("job_embedding_fresh_count")
+    job_reused = count("job_embedding_reused_count")
+    token_total = int(telemetry["local_token_count_calls"]) + int(telemetry["remote_token_count_calls"])
+    return {
+        # Loader invocations include warm cache lookups, not just model loads.
+        "model_loader_latency_ms": round(float(telemetry["model_load_ms"]), 3),
+        "inference_latency_ms": round(float(telemetry["provider_inference_ms"]), 3),
+        "time_to_first_job_retrieval_ms": telemetry["first_job_retrieval_ms"],
+        "token_count_calls": {
+            "local": int(telemetry["local_token_count_calls"]),
+            "remote": int(telemetry["remote_token_count_calls"]),
+            "total": token_total,
+            "prepare_input_calls": int(telemetry["prepare_input_calls"]),
+        },
+        "embedding_calls": {
+            "generate_with_metadata": int(telemetry["generate_embedding_calls"]),
+            "provider_encode_or_api": int(telemetry["provider_embedding_calls"]),
+            "model_loader_calls": int(telemetry["model_load_calls"]),
+        },
+        "cache_reuse": {
+            "candidate_embedding_fresh": candidate_fresh,
+            "candidate_embedding_reused": candidate_reused,
+            "candidate_cache_hit_rate": _cache_hit_rate(candidate_fresh, candidate_reused),
+            "job_embedding_fresh": job_fresh,
+            "job_embedding_reused": job_reused,
+            "job_cache_hit_rate": _cache_hit_rate(job_fresh, job_reused),
+        },
+        "semantic_alignment_summary": {
+            "requested_jobs": int(telemetry["semantic_requested_jobs"]),
+            "enabled_jobs": int(telemetry["semantic_enabled_jobs"]),
+            "disabled_jobs": int(telemetry["semantic_disabled_jobs"]),
+            "intentionally_deferred_jobs": int(telemetry["semantic_deferred_jobs"]),
+            "refreshable_degradation_jobs": int(telemetry["semantic_refreshable_degradation_jobs"]),
+            "execution_modes": sorted(telemetry["execution_modes"]),
+            "disabled_reasons": sorted(telemetry["disabled_reasons"]),
+            "backend_failed": any(state.get("semantic_backend_failed") for state in runtimes),
+            "backend_failure_count": count("semantic_backend_failure_count"),
+            "item_rejection_count": count("semantic_item_rejection_count"),
+            "input_rejection_count": count("semantic_input_rejection_count"),
+        },
+    }
+
+
+def _coverage_signature(manifest_rows: list[dict[str, Any]]) -> dict[str, Any]:
+    """Compare all assessed occurrences (not only the jobs that were admitted)."""
+    rows = sorted([
+        {
+            "job_id": str(row.get("canonical_job_identity") or row.get("job_url") or ""),
+            "states": sorted((row.get("coverage") or {}).get("states") or [], key=lambda item: str(item.get("occurrence_id") or "")),
+        }
+        for row in manifest_rows
+    ], key=lambda row: row["job_id"])
+    payload = json.dumps(rows, separators=(",", ":"), sort_keys=True, ensure_ascii=False).encode("utf-8")
+    return {
+        "job_count": len(rows),
+        "occurrence_count": sum(len(row["states"]) for row in rows),
+        "fingerprint": hashlib.sha256(payload).hexdigest(),
+    }
+
+
 def _run_shortlisting_condition(
     *,
     condition_name: str,
     fixture: dict[str, Any],
     config: dict[str, Any],
-    clear_candidate_cache: bool,
-    clear_model_cache: bool,
-    model_loader: Callable[[str, str | None], Any] | None,
+    model_loader: Callable[[str, str | None], Any],
     embed_error: Exception | None,
     progress: ProgressReporter | None,
 ) -> dict[str, Any]:
-    if clear_candidate_cache:
-        with evidence_module._CANDIDATE_EMBEDDING_CACHE_LOCK:
-            evidence_module._CANDIDATE_EMBEDDING_CACHE.clear()
-    if clear_model_cache and hasattr(embeddings_module._load_sentence_transformer_model, "cache_clear"):
-        embeddings_module._load_sentence_transformer_model.cache_clear()
-
     if progress is not None:
-        progress.emit(condition_name, f"starting {condition_name}", force=True)
+        progress.emit(condition_name, f"starting proof: {condition_name}", force=True)
 
     profile = dict(fixture["profile"])
     jobs = [dict(job) for job in fixture["jobs"]]
-    jobs_by_id = {
-        str(job["canonical_job_identity"]): job
-        for job in jobs
-    }
+    jobs_by_id = {str(job["canonical_job_identity"]): job for job in jobs}
     capacity = int(fixture["admission_capacity"])
     state: dict[str, Any] = {}
     noop_store = SimpleNamespace(
@@ -965,7 +1059,7 @@ def _run_shortlisting_condition(
     stage_adapter = _StageProgressAdapter(progress, condition_name)
 
     stage_started = time.perf_counter()
-    with _instrument_shortlisting_run(
+    with _instrument_retrieval_run(
         stage_started=stage_started,
         total_jobs=len(jobs),
         phase=condition_name,
@@ -986,53 +1080,16 @@ def _run_shortlisting_condition(
         )
     end_to_end_ms = round((time.perf_counter() - stage_started) * 1000.0, 3)
 
-    runtime_state = dict(state.get("_semantic_runtime_state") or {})
-    candidate_fresh = int(runtime_state.get("candidate_embedding_fresh_count") or 0)
-    candidate_reused = int(runtime_state.get("candidate_embedding_reused_count") or 0)
-    job_fresh = int(runtime_state.get("job_embedding_fresh_count") or 0)
-    job_reused = int(runtime_state.get("job_embedding_reused_count") or 0)
-
-    admitted_ids = [
-        str(row.get("canonical_job_identity") or row.get("job_url") or "")
-        for row in admitted
-    ]
-    strong_fit_ids = {
-        str(job["canonical_job_identity"])
-        for job in jobs
-        if job.get("strong_fit")
-    }
+    admitted_ids = [str(row.get("canonical_job_identity") or row.get("job_url") or "") for row in admitted]
+    strong_fit_ids = {str(job["canonical_job_identity"]) for job in jobs if job.get("strong_fit")}
     strong_fit_admitted = sum(1 for job_id in admitted_ids if job_id in strong_fit_ids)
     strong_fit_total = len(strong_fit_ids)
     manifest_rows = list((state.get("shortlist_admission_manifest") or {}).get("rows") or [])
-    factual_regressions = _evaluate_factual_support_regressions(manifest_rows, jobs_by_id)
-
-    token_total = int(telemetry["local_token_count_calls"]) + int(telemetry["remote_token_count_calls"])
     return {
         "condition": condition_name,
         "end_to_end_latency_ms": end_to_end_ms,
-        "cold_start_ms": round(float(telemetry["model_load_ms"]), 3),
-        "inference_latency_ms": round(float(telemetry["provider_inference_ms"]), 3),
-        "time_to_first_job_retrieval_ms": telemetry["first_job_retrieval_ms"],
+        **_retrieval_measurements(telemetry, [state.get("_semantic_runtime_state") or {}]),
         "time_to_first_assessment_ms": telemetry["first_assessment_ms"],
-        "token_count_calls": {
-            "local": int(telemetry["local_token_count_calls"]),
-            "remote": int(telemetry["remote_token_count_calls"]),
-            "total": token_total,
-            "prepare_input_calls": int(telemetry["prepare_input_calls"]),
-        },
-        "embedding_calls": {
-            "generate_with_metadata": int(telemetry["generate_embedding_calls"]),
-            "provider_encode_or_api": int(telemetry["provider_embedding_calls"]),
-            "model_load": int(telemetry["model_load_calls"]),
-        },
-        "cache_reuse": {
-            "candidate_embedding_fresh": candidate_fresh,
-            "candidate_embedding_reused": candidate_reused,
-            "candidate_cache_hit_rate": _cache_hit_rate(candidate_fresh, candidate_reused),
-            "job_embedding_fresh": job_fresh,
-            "job_embedding_reused": job_reused,
-            "job_cache_hit_rate": _cache_hit_rate(job_fresh, job_reused),
-        },
         "retrieval_and_admission": {
             "evaluation_pool_size": len(jobs),
             "admission_capacity": capacity,
@@ -1042,108 +1099,38 @@ def _run_shortlisting_condition(
             "strong_fit_admitted_count": strong_fit_admitted,
             "strong_fit_recall": round(strong_fit_admitted / strong_fit_total, 4) if strong_fit_total else None,
         },
-        "factual_support_regressions": factual_regressions,
-        "semantic_alignment_summary": {
-            "enabled_jobs": int(telemetry["semantic_enabled_jobs"]),
-            "disabled_jobs": int(telemetry["semantic_disabled_jobs"]),
-            "disabled_reasons": sorted(telemetry["disabled_reasons"]),
-            "backend_failed": bool(runtime_state.get("semantic_backend_failed")),
-            "backend_failure_count": int(runtime_state.get("semantic_backend_failure_count") or 0),
-            "item_rejection_count": int(runtime_state.get("semantic_item_rejection_count") or 0),
-            "input_rejection_count": int(runtime_state.get("semantic_input_rejection_count") or 0),
-        },
+        "coverage_signature": _coverage_signature(manifest_rows),
+        "factual_support_regressions": _evaluate_factual_support_regressions(manifest_rows, jobs_by_id),
     }
 
 
-def run_shortlisting_benchmark(
-    *,
-    provider_mode: str = "auto",
-    simulated_step_delay_ms: float = 0.0,
-    progress: ProgressReporter | None = None,
-    real_model_probe: dict[str, Any] | None = None,
-) -> dict[str, Any]:
-    """Run bounded active Shortlisting benchmark across cold, warm, and unavailable states."""
+def run_shortlisting_benchmark(*, progress: ProgressReporter | None = None) -> dict[str, Any]:
+    """Verify active deterministic Stage 5, with a controlled provider if unexpectedly called."""
     fixture = build_shortlisting_fixture()
     config = _shortlist_config()
+    model = _ControlledSemanticModel()
 
-    with evidence_module._CANDIDATE_EMBEDDING_CACHE_LOCK:
-        saved_candidate_cache = dict(evidence_module._CANDIDATE_EMBEDDING_CACHE)
+    def loader(_model_name: str, _revision: str | None) -> Any:
+        return model
 
-    real_model_available = bool((real_model_probe or {}).get("available"))
-    if provider_mode == "controlled":
-        use_controlled = True
-    elif provider_mode == "real":
-        use_controlled = False
-    else:
-        use_controlled = not real_model_available
-
-    if use_controlled:
-        provider_source = "controlled_deterministic_semantic"
-        controlled_model = _ControlledSemanticModel(step_delay_ms=simulated_step_delay_ms)
-        available_loader: Callable[[str, str | None], Any] | None = lambda _m, _r: controlled_model
-    else:
-        provider_source = "sentence_transformers_local"
-        available_loader = None
-
-    try:
-        cold_report = _run_shortlisting_condition(
-            condition_name="provider_available_cold",
-            fixture=fixture,
-            config=config,
-            clear_candidate_cache=True,
-            clear_model_cache=True,
-            model_loader=available_loader,
-            embed_error=None,
-            progress=progress,
-        )
-        warm_report = _run_shortlisting_condition(
-            condition_name="provider_available_warm",
-            fixture=fixture,
-            config=config,
-            clear_candidate_cache=False,
-            clear_model_cache=False,
-            model_loader=available_loader,
-            embed_error=None,
-            progress=progress,
-        )
-        unavailable_loader = (
-            available_loader
-            if available_loader is not None
-            else (lambda _m, _r: _ControlledSemanticModel())
-        )
-        unavailable_report = _run_shortlisting_condition(
-            condition_name="provider_unavailable",
-            fixture=fixture,
-            config=config,
-            clear_candidate_cache=True,
-            clear_model_cache=True,
-            model_loader=unavailable_loader,
-            embed_error=RuntimeError("simulated provider unavailable"),
-            progress=progress,
-        )
-        try:
-            batch_model = available_loader(MODEL, REVISION) if available_loader is not None else embeddings_module._load_sentence_transformer_model(MODEL, REVISION)
-            batch_texts = [build_job_summary_text(job) for job in fixture["jobs"]]
-            batching_report = _measure_synchronous_batching(
-                batch_texts, batch_model, provider_source=provider_source
+    # No local-model availability probe or cache warming is necessary for proof.
+    # The second run repeats the same stage, not a purported warm embedding run.
+    with _isolated_candidate_cache():
+        reports = {}
+        for name, error in (
+            ("semantic_configured", None),
+            ("repeat_run", None),
+            ("simulated_provider_unavailable", RuntimeError("simulated provider unavailable")),
+        ):
+            reports[name] = _run_shortlisting_condition(
+                condition_name=name, fixture=fixture, config=config, model_loader=loader,
+                embed_error=error, progress=progress,
             )
-        except Exception as exc:
-            batching_report = {
-                "available": False,
-                "reason": "local_model_unavailable" if provider_source == "sentence_transformers_local" else "controlled_batch_measurement_failed",
-                "failure_type": type(exc).__name__,
-                "adopted": False,
-            }
-        hot_path_profile = _profile_retrieval_hot_paths(fixture)
-    finally:
-        with evidence_module._CANDIDATE_EMBEDDING_CACHE_LOCK:
-            evidence_module._CANDIDATE_EMBEDDING_CACHE.clear()
-            evidence_module._CANDIDATE_EMBEDDING_CACHE.update(saved_candidate_cache)
-        if hasattr(embeddings_module._load_sentence_transformer_model, "cache_clear"):
-            embeddings_module._load_sentence_transformer_model.cache_clear()
-
+    baseline = reports["semantic_configured"]
     return {
-        "label": "bounded_active_shortlisting_verification",
+        "label": "bounded_deterministic_shortlisting_verification",
+        "execution_mode": SHORTLIST_PROOF_RETRIEVAL_MODE,
+        "provider_dependency": SHORTLIST_SEMANTIC_DEFERRED_REASON,
         "fixture": {
             "fixture_id": fixture["fixture_id"],
             "non_sensitive": bool(fixture["non_sensitive"]),
@@ -1153,37 +1140,147 @@ def run_shortlisting_benchmark(
             "negative_control_count": sum(1 for job in fixture["jobs"] if job.get("case_kind") == "negative_control"),
             "admission_capacity": fixture["admission_capacity"],
         },
-        "provider_source": provider_source,
-        "real_model_unavailable_reason": (
-            None if real_model_available else (real_model_probe or {}).get("failure_reason")
-        ),
-        "conditions": {
-            "provider_available_cold": cold_report,
-            "provider_available_warm": warm_report,
-            "provider_unavailable": unavailable_report,
+        "conditions": reports,
+        "provider_invariance_summary": {
+            "identical_admissions": all(
+                report["retrieval_and_admission"]["admitted_job_ids"] == baseline["retrieval_and_admission"]["admitted_job_ids"]
+                for report in reports.values()
+            ),
+            "identical_coverage": all(report["coverage_signature"] == baseline["coverage_signature"] for report in reports.values()),
         },
-        "cold_vs_warm_summary": {
-            "end_to_end_latency_delta_ms": round(
-                warm_report["end_to_end_latency_ms"] - cold_report["end_to_end_latency_ms"], 3
-            ),
-            "provider_embedding_call_delta": (
-                warm_report["embedding_calls"]["provider_encode_or_api"]
-                - cold_report["embedding_calls"]["provider_encode_or_api"]
-            ),
-            "token_count_call_delta": (
-                warm_report["token_count_calls"]["total"]
-                - cold_report["token_count_calls"]["total"]
-            ),
-            "warm_candidate_cache_reused": warm_report["cache_reuse"]["candidate_embedding_reused"],
-        },
-        "synchronous_batching_measurement": batching_report,
         "incremental_assessment_measurement": {
-            "first_assessment_latency_ms": cold_report["time_to_first_assessment_ms"],
-            "full_shortlisting_latency_ms": cold_report["end_to_end_latency_ms"],
+            "first_assessment_latency_ms": baseline["time_to_first_assessment_ms"],
+            "full_shortlisting_latency_ms": baseline["end_to_end_latency_ms"],
             "scheduler_transition_experiment": "not_run",
             "execution_policy": "full_barrier_retained; controlled fixture does not establish a representative benefit for incremental scheduling",
         },
-        "retrieval_hot_path_profile": hot_path_profile,
+    }
+
+
+def _run_cv_retrieval_condition(
+    *,
+    condition_name: str,
+    profile: dict[str, Any],
+    evidence_projection: dict[str, Any],
+    jobs: list[dict[str, Any]],
+    config: dict[str, Any],
+    model_loader: Callable[[str, str | None], Any] | None,
+    embed_error: Exception | None,
+    progress: ProgressReporter | None,
+) -> dict[str, Any]:
+    if progress is not None:
+        progress.emit(condition_name, f"starting CV evidence retrieval: {condition_name}", force=True)
+    runtimes = []
+    results = []
+    started = time.perf_counter()
+    with _instrument_retrieval_run(
+        stage_started=started, total_jobs=len(jobs), phase=condition_name,
+        progress=progress, model_loader=model_loader, embed_error=embed_error,
+    ) as telemetry:
+        for job in jobs:
+            # CV retrieves each job in its own runtime; only the candidate cache is shared.
+            # No Stage 5 provider cache or `_shortlist_assessment` mode is injected.
+            runtime = evidence_module._semantic_runtime_state()
+            runtimes.append(runtime)
+            bundle = pipeline_stage_runner.retrieve_evidence_bundle(
+                profile, job, top_k=3, config=config, evidence_projection=evidence_projection,
+                runtime_state=runtime,
+            )
+            alignment = bundle.get("semantic_alignment") or {}
+            results.append({
+                "job_id": str(job["canonical_job_identity"]),
+                "selected_evidence_ids": [str(item.get("evidence_id") or "") for item in bundle.get("selected_evidence") or []],
+                "semantic_enabled": bool(alignment.get("enabled")),
+                "disabled_reason": alignment.get("disabled_reason"),
+                "lexical_fallback_channels": list(alignment.get("lexical_fallback_channels") or []),
+                "refreshable_degradation": bool(alignment.get("refreshable_degradation")),
+            })
+    return {
+        "condition": condition_name,
+        "end_to_end_latency_ms": round((time.perf_counter() - started) * 1000.0, 3),
+        **_retrieval_measurements(telemetry, runtimes),
+        "job_results": results,
+    }
+
+
+def run_cv_retrieval_benchmark(
+    *,
+    provider_mode: str,
+    simulated_step_delay_ms: float = 0.0,
+    progress: ProgressReporter | None = None,
+    real_model_probe: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    """Measure the actual CV evidence retrieval kernel, not CV generation or Stage 5."""
+    fixture = build_shortlisting_fixture()
+    profile = dict(fixture["profile"])
+    jobs = [dict(job) for job in fixture["jobs"] if job.get("strong_fit")]
+    projection = evidence_module.build_evidence_projection(profile)
+    config = _shortlist_config()
+    real_model_available = bool((real_model_probe or {}).get("available"))
+    use_controlled = provider_mode == "controlled" or (provider_mode == "auto" and not real_model_available)
+    if use_controlled:
+        provider_source = "controlled_deterministic_semantic"
+        controlled_model = _ControlledSemanticModel(step_delay_ms=simulated_step_delay_ms)
+        available_loader: Callable[[str, str | None], Any] | None = lambda _m, _r: controlled_model
+    else:
+        provider_source = "sentence_transformers_local"
+        available_loader = None
+
+    def condition(
+        name: str, *, error: Exception | None = None,
+        loader: Callable[[str, str | None], Any] | None = available_loader,
+    ) -> dict[str, Any]:
+        return _run_cv_retrieval_condition(
+            condition_name=name, profile=profile, evidence_projection=projection, jobs=jobs,
+            config=config, model_loader=loader, embed_error=error, progress=progress,
+        )
+
+    def clear_model_cache() -> None:
+        if hasattr(embeddings_module._load_sentence_transformer_model, "cache_clear"):
+            embeddings_module._load_sentence_transformer_model.cache_clear()
+
+    try:
+        with _isolated_candidate_cache():
+            clear_model_cache()
+            cold = condition("provider_available_cold")
+            warm = condition("provider_available_warm")
+        with _isolated_candidate_cache():
+            clear_model_cache()
+            # The fault injection must work even when no real model is installed.
+            unavailable_loader = available_loader or (lambda _m, _r: _ControlledSemanticModel())
+            unavailable = condition("provider_unavailable", error=RuntimeError("simulated provider unavailable"), loader=unavailable_loader)
+        try:
+            batch_model = available_loader(MODEL, REVISION) if available_loader is not None else embeddings_module._load_sentence_transformer_model(MODEL, REVISION)
+            batching = _measure_synchronous_batching([build_job_summary_text(job) for job in jobs], batch_model, provider_source=provider_source)
+        except Exception as exc:
+            batching = {
+                "available": False,
+                "reason": "local_model_unavailable" if provider_source == "sentence_transformers_local" else "controlled_batch_measurement_failed",
+                "failure_type": type(exc).__name__,
+                "adopted": False,
+            }
+        hot_path_profile = _profile_retrieval_hot_paths(fixture)
+    finally:
+        clear_model_cache()
+
+    return {
+        "label": "bounded_downstream_cv_evidence_retrieval_verification",
+        "scope": "sequential CV retrieval kernel on known strong-fit fixture jobs; not full CV generation or scheduler latency",
+        "fixture": {"fixture_id": fixture["fixture_id"], "non_sensitive": True, "job_count": len(jobs)},
+        "provider_source": provider_source,
+        "real_model_unavailable_reason": None if real_model_available else (real_model_probe or {}).get("failure_reason"),
+        "conditions": {"provider_available_cold": cold, "provider_available_warm": warm, "provider_unavailable": unavailable},
+        "cold_vs_warm_summary": {
+            "end_to_end_latency_delta_ms": round(warm["end_to_end_latency_ms"] - cold["end_to_end_latency_ms"], 3),
+            "provider_embedding_call_delta": warm["embedding_calls"]["provider_encode_or_api"] - cold["embedding_calls"]["provider_encode_or_api"],
+            "token_count_call_delta": warm["token_count_calls"]["total"] - cold["token_count_calls"]["total"],
+            "warm_candidate_cache_reused": warm["cache_reuse"]["candidate_embedding_reused"],
+        },
+        "isolated_microbenchmarks": {
+            "label": "standalone measurements outside active proof and CV retrieval timings",
+            "synchronous_batching_measurement": batching,
+            "retrieval_hot_path_profile": hot_path_profile,
+        },
     }
 
 
@@ -1209,7 +1306,7 @@ def run_benchmark(
     strict_real_model: bool = False,
     progress_stream: TextIO | None = None,
 ) -> dict[str, Any]:
-    """Run requested semantic retrieval smoke and/or active Shortlisting verification."""
+    """Run proof-only Shortlisting, downstream semantic retrieval, and/or synthetic smoke."""
     progress = ProgressReporter(
         stream=progress_stream,
         min_interval_seconds=progress_interval_seconds,
@@ -1218,7 +1315,10 @@ def run_benchmark(
 
     synthetic_report: dict[str, Any] | None = None
     real_model_probe: dict[str, Any] | None = None
-    if provider_mode == "controlled":
+    if mode == "shortlist":
+        # No model probe or semantic microbenchmarks in a proof-only run.
+        pass
+    elif provider_mode == "controlled":
         synthetic_report = {
             "label": "synthetic_model_smoke_test",
             "available": False,
@@ -1239,16 +1339,17 @@ def run_benchmark(
 
     shortlist_report: dict[str, Any] | None = None
     if mode in {"all", "shortlist"}:
-        shortlist_report = run_shortlisting_benchmark(
-            provider_mode=provider_mode,
-            simulated_step_delay_ms=simulated_step_delay_ms,
-            progress=progress,
-            real_model_probe=real_model_probe,
+        shortlist_report = run_shortlisting_benchmark(progress=progress)
+    cv_report = None
+    if mode in {"all", "cv"}:
+        cv_report = run_cv_retrieval_benchmark(
+            provider_mode=provider_mode, simulated_step_delay_ms=simulated_step_delay_ms,
+            progress=progress, real_model_probe=real_model_probe,
         )
 
     progress.emit("complete", "benchmark finished", force=True)
     report: dict[str, Any] = {
-        "schema_version": "semantic_embedding_retrieval_benchmark_v2",
+        "schema_version": "semantic_embedding_retrieval_benchmark_v3",
         "created_at": datetime.now(timezone.utc).isoformat(),
         "runtime": {
             "python": platform.python_version(),
@@ -1267,6 +1368,8 @@ def run_benchmark(
         report["synthetic_model_smoke"] = synthetic_report
     if shortlist_report is not None:
         report["shortlisting_active_path"] = shortlist_report
+    if cv_report is not None:
+        report["downstream_cv_retrieval"] = cv_report
     return report
 
 
@@ -1338,15 +1441,15 @@ def main() -> None:
     parser.add_argument("--output", type=Path, help="Optional path for the JSON report.")
     parser.add_argument(
         "--mode",
-        choices=("all", "synthetic", "shortlist"),
+        choices=("all", "synthetic", "shortlist", "cv"),
         default="all",
-        help="Run synthetic smoke, active Shortlisting verification, or both.",
+        help="Run synthetic smoke, deterministic Shortlisting proof, downstream CV semantic retrieval, or all three.",
     )
     parser.add_argument(
         "--provider-mode",
         choices=("auto", "real", "controlled"),
         default="auto",
-        help="Use real local MiniLM when available, force real local MiniLM, or run controlled semantic vectors.",
+        help="For semantic modes only: use local MiniLM when available, force local MiniLM, or use controlled vectors.",
     )
     parser.add_argument(
         "--progress-interval-seconds",
@@ -1363,7 +1466,7 @@ def main() -> None:
     parser.add_argument(
         "--strict-real-model",
         action="store_true",
-        help="Fail if the real local sentence-transformers model is unavailable.",
+        help="Fail if the real local model is unavailable in semantic modes; not applicable to proof-only Shortlisting.",
     )
     args = parser.parse_args()
     report = run_benchmark(

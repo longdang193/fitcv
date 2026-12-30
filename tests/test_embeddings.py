@@ -1391,58 +1391,154 @@ def test_benchmark_progress_reporter_throttles_and_flushes() -> None:
 
 
 def test_benchmark_active_shortlisting_reports_cold_warm_and_unavailable_metrics() -> None:
+    from fitcv.contracts import SHORTLIST_PROOF_RETRIEVAL_MODE, SHORTLIST_SEMANTIC_DEFERRED_REASON
+
     bench = _load_semantic_benchmark_module()
-    report = bench.run_benchmark(
-        mode="shortlist",
-        provider_mode="controlled",
-        progress_interval_seconds=0.0,
-    )
+    report = bench.run_benchmark(mode="shortlist", provider_mode="controlled", progress_interval_seconds=0.0)
 
-    assert report["schema_version"] == "semantic_embedding_retrieval_benchmark_v2"
+    assert report["schema_version"] == "semantic_embedding_retrieval_benchmark_v3"
     assert "synthetic_model_smoke" not in report
+    assert "downstream_cv_retrieval" not in report
     shortlist = report["shortlisting_active_path"]
-    assert shortlist["label"] == "bounded_active_shortlisting_verification"
+    assert shortlist["label"] == "bounded_deterministic_shortlisting_verification"
+    assert shortlist["execution_mode"] == SHORTLIST_PROOF_RETRIEVAL_MODE
+    assert shortlist["provider_dependency"] == SHORTLIST_SEMANTIC_DEFERRED_REASON
     assert shortlist["fixture"]["non_sensitive"] is True
-    assert shortlist["provider_source"] == "controlled_deterministic_semantic"
-
-    cold = shortlist["conditions"]["provider_available_cold"]
-    warm = shortlist["conditions"]["provider_available_warm"]
-    unavailable = shortlist["conditions"]["provider_unavailable"]
-
-    for condition in (cold, warm, unavailable):
+    assert set(shortlist["conditions"]) == {"semantic_configured", "repeat_run", "simulated_provider_unavailable"}
+    baseline = shortlist["conditions"]["semantic_configured"]
+    for condition in shortlist["conditions"].values():
         assert condition["end_to_end_latency_ms"] >= 0.0
-        assert condition["cold_start_ms"] >= 0.0
         assert condition["time_to_first_job_retrieval_ms"] is not None
         assert condition["time_to_first_assessment_ms"] is not None
-        assert condition["token_count_calls"]["total"] >= 1
-        assert condition["embedding_calls"]["generate_with_metadata"] >= 1
+        assert condition["model_loader_latency_ms"] == condition["inference_latency_ms"] == 0.0
+        assert all(value == 0 for value in condition["token_count_calls"].values())
+        assert all(value == 0 for value in condition["embedding_calls"].values())
+        for name, value in condition["cache_reuse"].items():
+            if name.endswith("hit_rate"):
+                assert value is None
+            else:
+                assert value == 0
+        alignment = condition["semantic_alignment_summary"]
+        assert alignment["requested_jobs"] == alignment["disabled_jobs"] == alignment["intentionally_deferred_jobs"] == shortlist["fixture"]["job_count"]
+        assert alignment["enabled_jobs"] == alignment["refreshable_degradation_jobs"] == 0
+        assert alignment["backend_failed"] is False
+        assert alignment["backend_failure_count"] == 0
+        assert alignment["execution_modes"] == [SHORTLIST_PROOF_RETRIEVAL_MODE]
+        assert alignment["disabled_reasons"] == [SHORTLIST_SEMANTIC_DEFERRED_REASON]
         assert condition["retrieval_and_admission"]["strong_fit_recall"] == 1.0
+        assert condition["retrieval_and_admission"]["admitted_job_ids"] == baseline["retrieval_and_admission"]["admitted_job_ids"]
+        assert condition["coverage_signature"] == baseline["coverage_signature"]
+        assert condition["coverage_signature"]["job_count"] == shortlist["fixture"]["job_count"]
+        assert condition["coverage_signature"]["occurrence_count"] > 0
         assert condition["factual_support_regressions"]["regression_count"] == 0
-        assert condition["factual_support_regressions"]["checked_requirements"] > 0
-
-    assert warm["cache_reuse"]["candidate_embedding_reused"] > 0
-    assert warm["embedding_calls"]["provider_encode_or_api"] < cold["embedding_calls"]["provider_encode_or_api"]
-    assert unavailable["semantic_alignment_summary"]["backend_failed"] is True
-    assert unavailable["semantic_alignment_summary"]["disabled_jobs"] == shortlist["fixture"]["job_count"]
-    assert "embedding_backend_unavailable" in unavailable["semantic_alignment_summary"]["disabled_reasons"]
-    batching = shortlist["synchronous_batching_measurement"]
-    assert batching["available"] is True
-    assert batching["fixture_input_count"] == shortlist["fixture"]["job_count"]
-    assert batching["response_cardinality_valid"] is True
-    assert batching["adopted"] is False
+        assert condition["factual_support_regressions"]["checked_requirements"] == 4
+    assert shortlist["provider_invariance_summary"] == {"identical_admissions": True, "identical_coverage": True}
+    assert "cold_vs_warm_summary" not in shortlist
+    assert "isolated_microbenchmarks" not in shortlist
     incremental = shortlist["incremental_assessment_measurement"]
     assert incremental["first_assessment_latency_ms"] is not None
     assert incremental["full_shortlisting_latency_ms"] >= incremental["first_assessment_latency_ms"]
     assert incremental["scheduler_transition_experiment"] == "not_run"
-    profile = shortlist["retrieval_hot_path_profile"]
+    # Descriptive evidence only: no runtime pass/fail gates.
+    assert "gates" not in report
+    assert "passed" not in report
+
+
+@pytest.mark.parametrize("provider_mode", ["auto", "real"])
+def test_benchmark_proof_only_never_probes_or_runs_semantic_microbenchmarks(provider_mode, monkeypatch) -> None:
+    bench = _load_semantic_benchmark_module()
+
+    def forbidden(*args, **kwargs):
+        raise AssertionError("Proof-only benchmarking does not need a semantic model")
+
+    monkeypatch.setattr(bench, "_probe_local_model", forbidden)
+    monkeypatch.setattr(bench, "run_baseline", forbidden)
+    monkeypatch.setattr(bench, "run_cv_retrieval_benchmark", forbidden)
+    monkeypatch.setattr(bench, "_measure_synchronous_batching", forbidden)
+    monkeypatch.setattr(bench, "_profile_retrieval_hot_paths", forbidden)
+    report = bench.run_benchmark(mode="shortlist", provider_mode=provider_mode, strict_real_model=True)
+    assert "downstream_cv_retrieval" not in report and "synthetic_model_smoke" not in report
+    for condition in report["shortlisting_active_path"]["conditions"].values():
+        assert condition["embedding_calls"]["model_loader_calls"] == 0
+        assert condition["embedding_calls"]["provider_encode_or_api"] == 0
+
+
+def test_benchmark_downstream_cv_retrieval_reports_cold_warm_and_unavailable_metrics(monkeypatch) -> None:
+    bench = _load_semantic_benchmark_module()
+
+    def forbidden(*args, **kwargs):
+        raise AssertionError("Controlled CV benchmark attempted real model or remote provider access")
+
+    monkeypatch.setattr(bench.embeddings_module, "_load_sentence_transformer_model", forbidden)
+    monkeypatch.setattr(bench.embeddings_module, "_gemini_embedding", forbidden)
+    report = bench.run_benchmark(mode="cv", provider_mode="controlled", progress_interval_seconds=0.0)
+    assert report["schema_version"] == "semantic_embedding_retrieval_benchmark_v3"
+    assert "shortlisting_active_path" not in report and "synthetic_model_smoke" not in report
+    cv = report["downstream_cv_retrieval"]
+    assert cv["label"] == "bounded_downstream_cv_evidence_retrieval_verification"
+    assert cv["provider_source"] == "controlled_deterministic_semantic"
+    cold = cv["conditions"]["provider_available_cold"]
+    warm = cv["conditions"]["provider_available_warm"]
+    unavailable = cv["conditions"]["provider_unavailable"]
+    job_count = cv["fixture"]["job_count"]
+    assert job_count == 3
+    for condition in (cold, warm, unavailable):
+        assert condition["end_to_end_latency_ms"] >= 0.0
+        assert condition["model_loader_latency_ms"] >= 0.0
+        assert condition["time_to_first_job_retrieval_ms"] is not None
+        assert condition["token_count_calls"]["total"] > 0
+        assert condition["embedding_calls"]["generate_with_metadata"] > 0
+        assert condition["embedding_calls"]["provider_encode_or_api"] > 0
+        assert condition["semantic_alignment_summary"]["requested_jobs"] == job_count
+        assert condition["semantic_alignment_summary"]["intentionally_deferred_jobs"] == 0
+        assert len(condition["job_results"]) == job_count
+        assert all(job["selected_evidence_ids"] for job in condition["job_results"])
+    for available in (cold, warm):
+        assert available["semantic_alignment_summary"]["enabled_jobs"] == job_count
+        assert available["semantic_alignment_summary"]["backend_failed"] is False
+        assert all(job["semantic_enabled"] and not job["lexical_fallback_channels"] for job in available["job_results"])
+    assert cold["cache_reuse"]["candidate_embedding_fresh"] > 0
+    assert warm["cache_reuse"]["candidate_embedding_fresh"] == 0
+    assert warm["cache_reuse"]["candidate_embedding_reused"] > 0
+    assert warm["embedding_calls"]["provider_encode_or_api"] < cold["embedding_calls"]["provider_encode_or_api"]
+    assert cold["job_results"] == warm["job_results"]
+    assert unavailable["semantic_alignment_summary"]["backend_failed"] is True
+    assert unavailable["semantic_alignment_summary"]["disabled_jobs"] == job_count
+    assert unavailable["semantic_alignment_summary"]["refreshable_degradation_jobs"] == job_count
+    assert unavailable["semantic_alignment_summary"]["disabled_reasons"] == ["embedding_backend_unavailable"]
+    for job in unavailable["job_results"]:
+        assert not job["semantic_enabled"] and job["refreshable_degradation"]
+        assert job["disabled_reason"] == "embedding_backend_unavailable" and job["lexical_fallback_channels"]
+    assert [job["selected_evidence_ids"] for job in unavailable["job_results"]] == [job["selected_evidence_ids"] for job in cold["job_results"]]
+    isolated = cv["isolated_microbenchmarks"]
+    batching = isolated["synchronous_batching_measurement"]
+    assert batching["available"] is True
+    assert batching["fixture_input_count"] == job_count
+    assert batching["response_cardinality_valid"] is True
+    assert batching["vectors_match_single_input"] is True
+    assert batching["adopted"] is False
+    profile = isolated["retrieval_hot_path_profile"]
     assert profile["normalization"]["calls"] > 0
     assert profile["exact_cosine"]["calls"] > 0
     assert profile["pareto_admission"]["pool_size"] > 0
     assert profile["sqlite_schema_and_cleanup"]["repeat_call_count"] > 0
     assert profile["representative_database_profile_available"] is False
-    # Descriptive evidence only: no runtime pass/fail gates.
-    assert "gates" not in report
-    assert "passed" not in report
+
+
+def test_benchmark_missing_negative_control_is_not_a_pass() -> None:
+    bench = _load_semantic_benchmark_module()
+    jobs = {"control": {"forbidden_supported_requirements": ["required_skill:kubernetes"]}}
+    for rows in ([], [{"canonical_job_identity": "control", "coverage": {"states": []}}]):
+        report = bench._evaluate_factual_support_regressions(rows, jobs)
+        assert report["checked_requirements"] == report["regression_count"] == 1
+        assert report["regressions"][0]["observed_state"] == "missing"
+
+
+def test_benchmark_synthetic_only_excludes_active_shortlist_and_cv() -> None:
+    bench = _load_semantic_benchmark_module()
+    report = bench.run_benchmark(mode="synthetic", provider_mode="controlled")
+    assert "synthetic_model_smoke" in report
+    assert "shortlisting_active_path" not in report and "downstream_cv_retrieval" not in report
 
 
 def test_benchmark_auto_mode_reports_unavailable_real_model_and_runs_shortlisting(
@@ -1472,8 +1568,10 @@ def test_benchmark_auto_mode_reports_unavailable_real_model_and_runs_shortlistin
     assert "cold_start_ms" in smoke
 
     shortlist = report["shortlisting_active_path"]
-    assert shortlist["provider_source"] == "controlled_deterministic_semantic"
-    assert shortlist["conditions"]["provider_available_cold"]["retrieval_and_admission"]["strong_fit_recall"] == 1.0
+    assert shortlist["conditions"]["semantic_configured"]["retrieval_and_admission"]["strong_fit_recall"] == 1.0
+    assert shortlist["provider_invariance_summary"]["identical_coverage"]
+    assert report["downstream_cv_retrieval"]["provider_source"] == "controlled_deterministic_semantic"
+    assert report["downstream_cv_retrieval"]["conditions"]["provider_available_warm"]["cache_reuse"]["candidate_embedding_reused"] > 0
     assert "[benchmark-progress]" in stderr_buf.getvalue()
 
 
@@ -1487,7 +1585,7 @@ def test_benchmark_subprocess_streams_progress_before_exit_with_valid_json_stdou
     result = bench.run_benchmark_subprocess(
         [
             "--mode",
-            "shortlist",
+            "all",
             "--provider-mode",
             "controlled",
             "--progress-interval-seconds",
@@ -1506,8 +1604,9 @@ def test_benchmark_subprocess_streams_progress_before_exit_with_valid_json_stdou
     assert any("[benchmark-progress]" in line for line in observed_while_running)
     report = result["report"]
     assert isinstance(report, dict)
-    assert report["schema_version"] == "semantic_embedding_retrieval_benchmark_v2"
-    assert report["shortlisting_active_path"]["conditions"]["provider_available_warm"]["cache_reuse"]["candidate_embedding_reused"] > 0
+    assert report["schema_version"] == "semantic_embedding_retrieval_benchmark_v3"
+    assert report["shortlisting_active_path"]["conditions"]["repeat_run"]["embedding_calls"]["provider_encode_or_api"] == 0
+    assert report["downstream_cv_retrieval"]["conditions"]["provider_available_warm"]["cache_reuse"]["candidate_embedding_reused"] > 0
     assert output_file.exists()
     assert json.loads(output_file.read_text(encoding="utf-8"))["schema_version"] == report["schema_version"]
 
