@@ -6,7 +6,7 @@ import { RunSourceSelectionDialog } from "../scans/run-source-selection";
 import { triggerRun, generateIdempotencyKey } from "./api";
 import { ApiClientError, getApiErrorMessage } from "../../lib/api-client";
 
-export const PROVIDER_SETTINGS_HREF = "/app#/settings/providers";
+export const PROVIDER_SETTINGS_HREF = "/app/#/settings/api-providers";
 const EMPTY_SCAN_IDS: string[] = [];
 
 export type ProfileLoadStatus = "idle" | "loading" | "success" | "error";

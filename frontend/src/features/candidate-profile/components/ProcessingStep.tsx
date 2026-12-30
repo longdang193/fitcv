@@ -252,7 +252,7 @@ export const ProcessingStep: React.FC<ProcessingStepProps> = ({
           />
           {failurePresentation.requiresProviderSetup && (
             <a
-              href="#/settings/providers"
+              href="#/settings/api-providers"
               className="btn btn-primary"
               style={{ textDecoration: "none" }}
             >
