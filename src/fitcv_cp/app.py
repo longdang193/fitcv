@@ -7956,7 +7956,7 @@ def create_app(
 
         @app.get("/", include_in_schema=False)
         async def local_root() -> RedirectResponse:
-            return RedirectResponse("/app", status_code=307)
+            return RedirectResponse("/app/", status_code=307)
 
         app.include_router(build_local_router(templates))
 

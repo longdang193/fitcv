@@ -239,6 +239,8 @@ describe("runs feature route and api slice", () => {
   });
 
   it("links run readiness actions to provider settings and preserves action text", () => {
+    expect(PROVIDER_SETTINGS_HREF).toBe("/app/#/settings/api-providers");
+    expect(matchRoute(new URL(PROVIDER_SETTINGS_HREF, "http://localhost").hash, discoverFeatureRoutes()).id).toBe("api-providers");
     const markup = renderToStaticMarkup(
       React.createElement(RunErrorAction, {
         code: "local_readiness_required",

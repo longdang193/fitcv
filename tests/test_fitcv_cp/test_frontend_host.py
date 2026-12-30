@@ -84,15 +84,16 @@ def test_resolve_frontend_dist_dir_frozen_and_source():
 def test_local_root_redirects_to_app(local_client: TestClient):
     response = local_client.get("/", follow_redirects=False)
     assert response.status_code == 307
-    assert response.headers["location"] == "/app"
+    assert response.headers["location"] == "/app/"
 
 
 def test_app_spa_entry_and_deep_links(local_client: TestClient):
-    # Root /app
-    response = local_client.get("/app")
-    assert response.status_code == 200
-    assert "text/html" in response.headers["content-type"]
-    assert "FitCV" in response.text
+    # Canonical Vite base and compatibility with older links.
+    for path in ("/app/", "/app"):
+        response = local_client.get(path)
+        assert response.status_code == 200
+        assert "text/html" in response.headers["content-type"]
+        assert "FitCV" in response.text
 
     # Deep-link /app/candidate-profile
     deep_res = local_client.get("/app/candidate-profile")

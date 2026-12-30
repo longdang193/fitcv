@@ -649,7 +649,7 @@ def test_local_root_redirects_to_onboarding_when_setup_incomplete(local_client: 
     response = local_client.get("/", follow_redirects=False)
 
     assert response.status_code == 307
-    assert response.headers["location"] == "/app"
+    assert response.headers["location"] == "/app/"
 
 def test_onboarding_sets_csrf_cookie_and_redirects_incomplete_app(local_client: TestClient) -> None:
     onboarding = local_client.get("/local/onboarding")
@@ -686,7 +686,7 @@ def test_local_root_redirects_to_runs_when_setup_complete(local_client: TestClie
     response = local_client.get("/", follow_redirects=False)
 
     assert response.status_code == 307
-    assert response.headers["location"] == "/app"
+    assert response.headers["location"] == "/app/"
 
 
 def test_completed_onboarding_redirects_to_runs(
@@ -698,7 +698,7 @@ def test_completed_onboarding_redirects_to_runs(
     response = local_client.get("/local/onboarding", follow_redirects=False)
 
     assert response.status_code == 303
-    assert response.headers["location"] == "/app"
+    assert response.headers["location"] == "/app/"
 
 def test_onboarding_resumes_saved_step(local_client: TestClient) -> None:
     state_path = Path(__import__("os").environ["FITCV_LOCAL_DATA_ROOT"]) / "onboarding.json"
@@ -1149,7 +1149,12 @@ def test_onboarding_links_to_canonical_configuration_and_omits_legacy_forms(
 
     assert response.status_code == 200
     assert response.headers["cache-control"] == "no-store"
-    assert 'href="/app#/settings/providers"' in response.text
+    assert 'href="/app/#/candidate-profile">Open Candidate Profiles in App' in response.text
+    assert 'href="/app/#/settings/api-providers">Open API Providers' in response.text
+    assert 'href="/app/#/settings/llm-configuration">Open LLM Configuration' in response.text
+    assert re.search(r'href="/app/#/settings/api-providers"[^>]*>API Providers</a>', response.text)
+    assert re.search(r'href="/app/#/settings/llm-configuration"[^>]*>LLM Configuration</a>', response.text)
+    assert "/app#/" not in response.text
     assert 'href="/admin/api-providers"' not in response.text
     assert 'href="/admin/llm-configuration"' not in response.text
     assert 'name="controller_settings_present"' not in response.text
