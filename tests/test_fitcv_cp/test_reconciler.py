@@ -15,10 +15,45 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from unittest.mock import patch
 
+import pytest
+
+from fitcv_cp import reconciler
 from fitcv_cp.models import PipelineRun, RunEvent, RunStatus
 from fitcv_cp.reconciler import QueueProbeResult, _requeue_run, reconcile_abandoned_attempts
 from fitcv_cp.run_artifact_contracts import run_attempt_payload_v1
 from fitcv_cp.retry_settings import RetrySettings
+
+
+class _ControlledRetryTimer:
+    """Unit tests advance retry time explicitly; never run outside their mocks."""
+
+    def __init__(self, interval, function):
+        self.interval = interval
+        self.function = function
+        self.daemon = False
+        self.started = False
+        self.cancelled = False
+
+    def start(self):
+        self.started = True
+
+    def cancel(self):
+        self.cancelled = True
+
+
+@pytest.fixture(autouse=True)
+def _isolated_deferred_retry_wakeups(monkeypatch):
+    # The fake stores below deliberately outlive a single reconcile pass, but
+    # their retry callbacks must not outlive the test. A real daemon timer can
+    # otherwise execute against a different test's queue mock several seconds
+    # later. Keep scheduler bookkeeping isolated as well as the fake clock.
+    pending = {}
+    monkeypatch.setattr(reconciler, "_DEFERRED_RETRY_TIMERS", pending)
+    monkeypatch.setattr(reconciler.threading, "Timer", _ControlledRetryTimer)
+    yield
+    for run_id, attempt_id in list(pending):
+        reconciler._cancel_deferred_retry_wakeup(run_id, attempt_id)
+    assert not pending
 
 
 @dataclass
@@ -152,6 +187,9 @@ def test_event_only_retryable_failure_intent_defers_without_failing_run_first() 
     assert [status for _run_id, status in store.status_updates] == [RunStatus.QUEUED]
     assert any(event.stage == "run_retry_deferred" for event in store.appended)
     enqueue.assert_not_called()
+    timer = reconciler._DEFERRED_RETRY_TIMERS[(run.run_id, "event-a1")]
+    assert isinstance(timer, _ControlledRetryTimer)
+    assert timer.started and timer.interval == 10.0
 
 
 def test_retry_publication_does_not_schedule_after_fresh_cancellation() -> None:
@@ -1021,20 +1059,10 @@ def test_deferred_retry_schedules_wakeup_and_publishes_without_page_access() -> 
 
     scheduled: list[tuple[float, object]] = []
 
-    class _FakeTimer:
-        def __init__(self, interval, function):
-            self.interval = interval
-            self.function = function
-            self.daemon = False
-            self.started = False
-            self.cancelled = False
-
+    class _FakeTimer(_ControlledRetryTimer):
         def start(self):
-            self.started = True
+            super().start()
             scheduled.append((self.interval, self.function))
-
-        def cancel(self):
-            self.cancelled = True
 
     with (
         patch(
