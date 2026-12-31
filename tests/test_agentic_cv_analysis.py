@@ -161,6 +161,27 @@ def test_invalid_stage6_handoff_does_not_bypass_fit_gate(mutate) -> None:
     assert result["status"] == "handoff_contract_failed"
 
 
+def test_responsibility_experience_facts_require_same_attested_fragment():
+    from fitcv.agentic_cv_analysis import _experience_evidence_facts
+
+    job = {"responsibility_entities": [
+        {"source_requirement_id": "tool", "text": "Build dashboards in Grafana"},
+        {"source_requirement_id": "research", "text": "Conduct market and competitor research"},
+    ]}
+    items = [
+        {"evidence_id": "wrong-tool", "text": "Built dashboards in Power BI.", "name": "Grafana dashboards"},
+        {"evidence_id": "cross-fragment", "text": "Built dashboards in Power BI. Reviewed Grafana permissions."},
+        {"evidence_id": "future", "text": "Planned to conduct market and competitor research."},
+        {"evidence_id": "direct", "text": "Conducted market and competitor research."},
+    ]
+    facts = _experience_evidence_facts(job, {}, {}, evidence_projection={"items": items})
+    by_id = {fact["requirement_id"]: fact for fact in facts}
+    assert by_id["tool"]["capability_evidence_ids"] == []
+    assert by_id["tool"]["qualified_evidence_ids"] == []
+    assert by_id["research"]["capability_evidence_ids"] == ["direct"]
+    assert by_id["research"]["qualified_evidence_ids"] == ["direct"]
+
+
 def test_responsibility_direct_support_reaches_requirement_coverage() -> None:
     job = {
         "responsibilities": ["Build SQL pipelines"],

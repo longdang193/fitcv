@@ -959,7 +959,7 @@ def test_responsibility_support_requires_specific_object_match() -> None:
     assert support == {}
 
 
-def test_responsibility_support_accepts_reviewed_equivalent_proof() -> None:
+def test_responsibility_support_keeps_broad_equivalences_as_transfer_candidates() -> None:
     cases = [
         (
             "You reach for a tool instead of grinding through something manually.",
@@ -994,7 +994,9 @@ def test_responsibility_support_accepts_reviewed_equivalent_proof() -> None:
             evidence,
             metadata,
         )
-        assert assessment["verified_support"] is True
+        assert assessment["candidate_match"] is True
+        assert assessment["verified_support"] is False
+        assert assessment["direct_scope_match"] is False
 
 
 def test_responsibility_support_preserves_qualifier_and_requirement_boundaries() -> None:
@@ -1022,13 +1024,18 @@ def test_responsibility_support_preserves_qualifier_and_requirement_boundaries()
     assert master_degree["verified_support"] is False
 
 
-def test_responsibility_support_accepts_bounded_or_compound_requirement_proof() -> None:
+def test_responsibility_support_does_not_promote_only_one_compound_requirement() -> None:
+    result = evidence_module._assess_responsibility_support(
+        "Sicherer Umgang mit MS Office sowie Online-Systemen und Datenbanken",
+        "Prepared recurring analysis and reporting materials in Excel and PowerPoint.",
+        {"source_section": "experiences", "skills": ["microsoft excel", "microsoft powerpoint"]},
+    )
+    assert result["candidate_match"] is True
+    assert result["verified_support"] is False
+
+
+def test_responsibility_support_accepts_bounded_or_requirement_proof() -> None:
     cases = [
-        (
-            "Sicherer Umgang mit MS Office sowie Online-Systemen und Datenbanken",
-            "Prepared recurring analysis and reporting materials in Excel and PowerPoint.",
-            {"source_section": "experiences", "skills": ["microsoft excel", "microsoft powerpoint"]},
-        ),
         (
             "a bachelor’s degree or higher in data science;",
             "Bachelor's Degree in Data Science",
@@ -1149,6 +1156,75 @@ def test_responsibility_support_does_not_promote_generic_essential_evidence() ->
     assert generic_domain["verified_support"] is False
     assert exact_tool["verified_support"] is True
     assert exact_domain["verified_support"] is True
+
+
+@pytest.mark.parametrize(
+    ("requirement", "proof", "metadata"),
+    [
+        ("Dashboards in Grafana erstellen und weiterentwickeln", "Maintained regional sales dashboards in Power BI.", {}),
+        ("Build dashboards in Grafana", "Built regional sales dashboards in Power BI.", {}),
+        ("Conduct market and competitor research", "Planned to conduct market and competitor research.", {}),
+        ("Conduct market and competitor research", "Would conduct market and competitor research.", {}),
+        ("Conduct market and competitor research", "Conduct market and competitor research if needed.", {}),
+        ("Conduct market and competitor research", "Conduct market and competitor research", {"source_section": "certifications"}),
+        ("Bachelor degree in computer science", "Expected Bachelor degree in computer science", {"source_section": "education"}),
+        ("Build dashboards in Grafana", "Built dashboards in Power BI and monitored Grafana alerts.", {}),
+        ("Build reports using Python", "Built reports using Excel and used Python for payroll.", {}),
+        ("Build reports using Python for 3 years", "Used SQL for 5 years and built reports using Python for 1 year.", {}),
+        ("Maintain accurate recruitment databases", "Completed a data analytics certification.",
+         {"source_section": "certifications", "role": "Data Analyst"}),
+        ("Take responsibility for fulfillment teams", "Managed a software project through delivery.",
+         {"name": "Workflow project"}),
+        ("Support the team in conducting KYC checks", "Supported the team with calendar coordination.", {}),
+        ("Maintain accurate CRM records using Salesforce", "Maintained accurate research records using Excel.", {}),
+        ("Discuss results with model validation teams", "Reviewed results and coordinated with sales teams.", {}),
+        ("Work on customer projects", "Worked on a personal coding exercise.", {}),
+        ("Support", "Supported internal administration.", {}),
+        ("Build SQL dashboards", "Investigated SQL query performance.",
+         {"name": "Build SQL dashboards", "business_value": "Build SQL dashboards"}),
+        ("Experience in executive search", "Conducted executive product research.", {}),
+        ("Experience in research and recruitment", "Conducted market research.", {"source_section": "experiences"}),
+        ("Bachelor degree in computer science", "Completed a course assignment.",
+         {"source_section": "education", "role": "Bachelor degree in computer science"}),
+        ("Use Claude Code daily", "Used a generic code editor daily.",
+         {"name": "Claude Code project"}),
+    ],
+)
+def test_responsibility_full_proof_requires_actual_action_and_scope(requirement, proof, metadata):
+    assessment = evidence_module._assess_responsibility_support(requirement, proof, metadata)
+    assert assessment["verified_support"] is False
+
+
+@pytest.mark.parametrize(
+    ("requirement", "proof"),
+    [
+        ("Conduct market and competitor research", "Conducted market research, including competitor benchmarking."),
+        ("Conduct market and competitor research", "Planned and conducted market and competitor research."),
+        ("Conduct market and competitor research", "Conducted market and competitor research that will inform strategy."),
+        ("Manage fulfillment teams", "Managed fulfillment teams across regional facilities."),
+        ("Build dashboards in Grafana", "Built monitoring dashboards in Grafana."),
+        ("Build dashboards in Grafana", "Built and deployed dashboards in Grafana."),
+        ("Build dashboards and maintain reports", "Built dashboards and maintained reports."),
+        ("Build reports using Python for 3 years", "Used SQL for 1 year and built reports using Python for 4 years."),
+        ("Support the team in conducting KYC checks", "Supported the team in conducting KYC checks."),
+        ("Maintain accurate CRM records using Salesforce", "Maintained accurate CRM records using Salesforce."),
+        ("Experience in executive search or recruitment", "Conducted recruitment interviews."),
+        ("Experience in research and recruitment", "Conducted recruitment research."),
+        ("Use Claude Code for at least 3 years", "Used Claude Code for 4 years."),
+    ],
+)
+def test_responsibility_direct_scope_preserves_valid_work(requirement, proof):
+    assert evidence_module._assess_responsibility_support(requirement, proof)["verified_support"] is True
+
+
+def test_responsibility_support_map_cannot_stitch_fragments_or_parent_metadata():
+    requirement = [{"source_requirement_id": "duty", "text": "Build dashboards in Grafana"}]
+    items = [
+        {"evidence_id": "cross-fragment", "text": "Built dashboards in Power BI. Reviewed Grafana permissions."},
+        {"evidence_id": "parent-title", "text": "Built dashboards in Power BI.", "name": "Grafana project"},
+        {"evidence_id": "direct", "text": "Built dashboards in Grafana."},
+    ]
+    assert evidence_module._responsibility_support_map(items, requirement) == {"duty": ["direct"]}
 
 
 def test_responsibility_support_requires_all_mandatory_constraint_facts() -> None:
@@ -3073,7 +3149,7 @@ def test_pre_migration_run_snapshot_retains_its_retrieval_contract_fingerprint()
 
     contract = evidence_module.build_cv_analysis_contract_fingerprint(snapshot)
 
-    assert contract["fingerprint"] == "e4033e383bf3fe6706b7148621f7b4d0c4a13046363c67802987bdc5292da9e8"
+    assert contract["fingerprint"] == "b204c84cdea83a6a57341516b0f94cd7d410a43453242a03e81c23c2d4b9d8c7"
     assert contract["payload"]["experience_evidence_mode"] == "strict"
     assert contract["payload"]["semantic_alignment"]["enabled"] is False
     assert contract["payload"]["selection_policy"]["requirement_gain_weight"] == 0.0
@@ -3453,7 +3529,7 @@ def test_cv_analysis_contract_rejects_v2_requirement_support_policy_fingerprint(
     legacy_payload["requirement_support_policy_version"] = "requirement-support-v2"
     legacy_fingerprint = evidence_module._stable_json_fingerprint(legacy_payload)
 
-    assert current["payload"]["requirement_support_policy_version"] == "requirement-support-v6"
+    assert current["payload"]["requirement_support_policy_version"] == "requirement-support-v7"
     assert current["fingerprint"] != legacy_fingerprint
 
 

@@ -39,6 +39,7 @@ from fitcv.evidence import (
     _assess_requirement_support,
     _assess_responsibility_support,
     _build_support_fragments,
+    _support_fragments,
     _descriptor_requirement_ref,
     EXPERIENCE_EVIDENCE_POLICY_VERSION,
     REQUIREMENT_SUPPORT_POLICY_VERSION,
@@ -284,18 +285,17 @@ def _experience_evidence_facts(
             if not evidence_id:
                 continue
             if descriptor.get("requirement_type") == "responsibility":
-                text = " ".join(
-                    str(item.get(field) or "")
-                    for field in ("text", "name", "title", "role", "business_value")
-                )
-                assessment = _assess_responsibility_support(
-                    requirement_text,
-                    text,
-                    item,
-                    full_config,
-                )
-                capability_match = bool(assessment.get("candidate_match"))
-                qualified_match = bool(assessment.get("verified_support"))
+                # Match exactly the same individual support fragments as
+                # Stage 5. Parent metadata and disconnected sentences may
+                # overlap for retrieval, but do not jointly attest a duty.
+                assessments = [
+                    _assess_responsibility_support(
+                        requirement_text, str(fragment.get("text") or ""), item, full_config,
+                    )
+                    for fragment in _support_fragments(item, full_config)
+                ]
+                capability_match = any(assessment["direct_scope_match"] for assessment in assessments)
+                qualified_match = any(assessment["verified_support"] for assessment in assessments)
             else:
                 assessment = _assess_requirement_support(item, descriptor, full_config)
                 capability_match = bool(assessment.get("canonical_match"))
