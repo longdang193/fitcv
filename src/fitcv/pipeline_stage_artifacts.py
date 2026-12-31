@@ -33,6 +33,7 @@ from fitcv.ranking_contract import (
     validate_ranking_cv_handoff,
 )
 from fitcv.pipeline_contracts import dedupe_diagnostics
+from fitcv.contracts import SHORTLIST_PROOF_RETRIEVAL_MODE, SHORTLIST_SEMANTIC_DEFERRED_REASON
 
 
 def truncate_stage_text(value: str, *, limit: int) -> str:
@@ -554,7 +555,15 @@ def build_shortlist_stage_block(
             **({"job_vector_retrieval_performed": False} if requirement_aware else {}),
             **({key: 0 for key in shortlist_embedding_reuse_counts} if requirement_aware else shortlist_embedding_reuse_counts),
             **({"semantic_evidence_embedding_counts": shortlist_diagnostics.get("semantic_evidence_embedding_counts") or {},
-                "degraded_selection": shortlist_diagnostics.get("degraded_selection") or {}} if requirement_aware else {}),
+                "degraded_selection": shortlist_diagnostics.get("degraded_selection") or {},
+                "semantic_retrieval": {
+                    "execution_mode": SHORTLIST_PROOF_RETRIEVAL_MODE,
+                    "enabled": False,
+                    "requested_enabled": shortlist_diagnostics.get("semantic_alignment_requested"),
+                    "disabled_reason": SHORTLIST_SEMANTIC_DEFERRED_REASON
+                    if shortlist_diagnostics.get("semantic_alignment_requested") is not False
+                    else "disabled_by_configuration",
+                }} if requirement_aware else {}),
             "raw_shortlist_anomaly_urls": sample_strings_builder(
                 list(shortlist_diagnostics.get("raw_hit_anomaly_sample") or [])
             ),
@@ -1002,6 +1011,90 @@ def build_cv_analysis_stage_block(
     )
 
 
+def summarize_cv_semantic_retrieval(records: list[dict[str, Any]]) -> dict[str, Any]:
+    """Describe observed retrieval, not configured intent or number of HTTP calls.
+
+    Legacy records repeat the same job-level telemetry on each selected evidence
+    item. Use at most one observation per record, never sum the item copies.
+    """
+    counts = {
+        side: {"fresh": 0, "reused": 0}
+        for side in ("candidate_evidence", "job_context")
+    }
+    outcomes = dict.fromkeys((
+        "semantic_jobs", "fallback_jobs", "disabled_jobs", "unavailable_jobs",
+        "unobserved_jobs", "historical_only_jobs", "jobs_with_embedding_counts",
+    ), 0)
+    reasons: dict[str, int] = {}
+    failure_reasons: dict[str, int] = {}
+    backends: set[str] = set()
+    for record in records:
+        observed = record.get("semantic_retrieval")
+        if not isinstance(observed, dict) or not observed:
+            # Older analysis reuse records can contain historical diagnostics.
+            # Do not attribute those counts to a new run.
+            if record.get("analysis_reuse_status") == "reused_exact_match" or (
+                record.get("markdown_native") is not True
+                and record.get("cv_generation_reuse_status") in {"reused_exact_match", "retained_prior_artifact"}
+            ):
+                outcomes["historical_only_jobs"] += 1
+                continue
+            selection = record.get("evidence_selection_summary") or {}
+            observed = selection.get("semantic_alignment") if isinstance(selection, dict) else None
+            if not isinstance(observed, dict) or not observed:
+                observed = next((
+                    item["semantic_alignment"] for item in (record.get("evidence_used") or [])
+                    if isinstance(item, dict) and isinstance(item.get("semantic_alignment"), dict)
+                    and item["semantic_alignment"]
+                ), {})
+        if not observed or type(observed.get("enabled")) is not bool:
+            outcomes["unobserved_jobs"] += 1
+            continue
+        if observed["enabled"]:
+            outcomes["semantic_jobs"] += 1
+        elif observed.get("requested_enabled") is False:
+            outcomes["disabled_jobs"] += 1
+        elif observed.get("requested_enabled") is True:
+            outcomes["unavailable_jobs"] += 1
+        else:
+            outcomes["unobserved_jobs"] += 1
+        if observed.get("lexical_fallback_channels") or (
+            observed.get("requested_enabled") is True
+            and observed.get("disabled_reason") == "optional_evidence_retrieval_failed"
+        ):
+            outcomes["fallback_jobs"] += 1
+        reason = observed.get("disabled_reason")
+        if isinstance(reason, str) and reason:
+            reasons[reason] = reasons.get(reason, 0) + 1
+        failure_reason = observed.get("embedding_failure_reason")
+        if isinstance(failure_reason, str) and failure_reason:
+            failure_reasons[failure_reason] = failure_reasons.get(failure_reason, 0) + 1
+        backend = observed.get("embedding_backend")
+        if observed["enabled"] and isinstance(backend, dict) and isinstance(backend.get("backend_id"), str):
+            backends.add(backend["backend_id"])
+        job_counts = observed.get("embedding_counts")
+        if isinstance(job_counts, dict) and all(
+            isinstance(job_counts.get(side), dict)
+            and all(type(job_counts[side].get(kind)) is int and job_counts[side][kind] >= 0
+                    for kind in ("fresh", "reused"))
+            for side in counts
+        ):
+            outcomes["jobs_with_embedding_counts"] += 1
+            for side in counts:
+                for kind in counts[side]:
+                    counts[side][kind] += job_counts[side][kind]
+    return {
+        "execution_mode": "cv_evidence_retrieval",
+        "jobs_total": len(records),
+        **outcomes,
+        "embedding_counts": counts if outcomes["jobs_with_embedding_counts"] else None,
+        "embedding_counts_unit": "fresh_vector_computations_and_cache_lookups",
+        "observed_semantic_backends": sorted(backends),
+        "disabled_reason_counts": reasons,
+        "embedding_failure_reason_counts": failure_reasons,
+    }
+
+
 def build_cv_generation_stage_block(
     *,
     cv_generation_reached: bool,
@@ -1086,6 +1179,7 @@ def build_cv_generation_stage_block(
             "shared_failure_total": len(shared_failures),
             "analysis_ready_jobs_total": len(generation_input_records),
             "analysis_ready_source": "legacy_cv_analysis" if ready_records else "direct_generation_handoff",
+            "semantic_retrieval": summarize_cv_semantic_retrieval(cv_generation_debug_records),
             "quality_metrics": cv_generation_quality_metrics,
             "reuse_metrics": cv_generation_reuse_metrics,
             "cv_generation_model": cv_generation_model_summarizer(
