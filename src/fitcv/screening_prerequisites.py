@@ -16,16 +16,35 @@ _SPACE = re.compile(r"\s+")
 _ACTIVE = {"present", "current", "ongoing", "now", "seit", "heute", "laufend", "in progress", "bis heute"}
 _DOCTORATE = re.compile(r"\b(?:ph\.?\s*d\.?|doctorat(?:e|al)|doktorand(?:in)?|promotion)\b", re.I)
 _UNIVERSITY = re.compile(r"\b(?:master|bachelor|m\.?\s*sc\.?|b\.?\s*sc\.?|m\.?\s*a\.?|b\.?\s*a\.?)\b", re.I)
-_PHD_ENROLMENT = re.compile(r"\b(?:ph\.?\s*d\.?|doctoral)\s+(?:student|candidate)\b|\b(?:doktorand(?:in)?|promovierend[eern]*)\b", re.I)
+_PHD_CURRENT_PURSUIT = r"currently\s+(?:pursuing|enrolled\s+in)\s+(?:an?\s+)?(?:ph\.?\s*d\.?|doctorate|doctoral\s+(?:degree|program(?:me)?))"
+_PHD_ENROLMENT = re.compile(
+    r"\b(?:ph\.?\s*d\.?|doctoral)\s+(?:student|candidate)\b|"
+    r"\b(?:doktorand(?:in)?|promovierend[eern]*)\b|\b" + _PHD_CURRENT_PURSUIT + r"\b", re.I,
+)
 _PHD_YEAR_STAGE = re.compile(r"\b(?:in (?:your|the) (?:third|3rd) year or later|(?:at least|minimum) (?:the )?third year)\b", re.I)
 _SCHOOL_ROLE = re.compile(r"\bschülerpraktikum\b|\bfos[- ]praktik\w*|\bschool\s+(?:pupil|student)\s+internship\b", re.I)
 _SCHOOL_CONDITION = re.compile(r"\b(?:schulzeit|schulferien|school\s+holidays|currently\s+attend\w*\s+school|fachoberschule|fos[- ]jahrespraktikum)\b", re.I)
 _OPTIONAL = re.compile(r"\b(?:preferred|desirable|optional|ideally|nice\s+to\s+have|wünschenswert|idealerweise|von vorteil|plus)\b", re.I)
 _AMBIGUOUS_ALT = re.compile(r"\b(?:or|oder)\b(?!\s+(?:a\s+)?related\s+(?:field|discipline)\b)", re.I)
+# Only an anchored list of study fields sharing one explicit doctorate status
+# can justify treating OR as a field choice, rather than an applicant path.
+_PHD_FIELD = r"[^,;.!?/:()\[\]]+"
+_PHD_RELATED_FIELD = r"(?:a\s+)?(?:(?:closely|directly)\s+)?related\s+(?:field|discipline)"
 _PHD_FIELD_ALTERNATIVE = re.compile(
-    r"(?:you\s+are\s+)?(?:an?\s+)?(?:ph\.?\s*d\.?|doctoral)\s+(?:student|candidate)"
-    r"\s+in\s+[^,;.!?/:]+\s+or\s+(?:a\s+)?related\s+(?:field|discipline)"
-    r"(?:,?\s+in\s+(?:your|the)\s+(?:third|3rd)\s+year\s+or\s+later)?[.!]?", re.I
+    r"(?:(?:you\s+)?are\s+)?(?:(?:an?\s+)?(?:ph\.?\s*d\.?|doctoral)\s+(?:student|candidate)|"
+    + _PHD_CURRENT_PURSUIT + r")\s+in\s+(?P<fields>" + _PHD_FIELD + r"(?:,\s*" + _PHD_FIELD + r")*?)"
+    r",?\s+or\s+" + _PHD_RELATED_FIELD
+    + r"(?:,?\s+in\s+(?:your|the)\s+(?:third|3rd)\s+year\s+or\s+later)?[.!]?", re.I,
+)
+_PHD_AMBIGUOUS_ALT = re.compile(r"\b(?:or|oder)\b(?!\s+" + _PHD_RELATED_FIELD + r"\b)", re.I)
+_PHD_NON_FIELD = re.compile(
+    r"\b(?:degree|student|candidate|graduate|experience|training|qualification|"
+    r"certificate|certification|enrolment|enrollment|programme|program|"
+    r"without|not|instead|alternatively|either|eligible|preferred|optional)\b", re.I,
+)
+_PHD_CURRENT_PURSUIT_CLAUSE = re.compile(
+    r"(?:(?:you\s+)?are\s+)?" + _PHD_CURRENT_PURSUIT
+    + r"(?:\s+in\s+(?P<fields>" + _PHD_FIELD + r"))?[.!]?", re.I,
 )
 _YEAR_ALTERNATIVE = re.compile(r"\bor\s+later\b|\boder\s+später\b", re.I)
 # This exception can turn an OR from ambiguous into a hard exclusion. Only
@@ -237,6 +256,12 @@ def _shared_doctoral_requirement_scope(source: str, start: int, end: int) -> boo
     return True
 
 
+def _safe_doctoral_fields(match: re.Match[str]) -> bool:
+    fields = match.group("fields") or ""
+    return not (_PHD_NON_FIELD.search(fields) or _NON_DOCTORAL_PATH.search(fields)
+                or _UNIVERSITY.search(fields) or _OPTIONAL.search(fields))
+
+
 def _source_proves_shared_doctoral_status(
     quote: str, row: Mapping[str, Any], children: Mapping[str, Mapping[str, Any]],
     source: str, anchor: tuple[int, int] | None,
@@ -249,7 +274,9 @@ def _source_proves_shared_doctoral_status(
     leave the OR ambiguous.
     """
     without_year = _YEAR_ALTERNATIVE.sub("", quote)
-    if anchor is None or not _PHD_FIELD_ALTERNATIVE.fullmatch(quote) or _AMBIGUOUS_ALT.search(without_year):
+    field_match = _PHD_FIELD_ALTERNATIVE.fullmatch(quote)
+    if (anchor is None or not field_match or _PHD_AMBIGUOUS_ALT.search(without_year)
+            or not _safe_doctoral_fields(field_match)):
         return False
     # A single complete parent anchor is necessary: another parent span may
     # express an alternative not captured by the direct child anchors.
@@ -337,7 +364,9 @@ def _source_quotes(job: Mapping[str, Any]) -> list[tuple[str, bool, bool, bool]]
             # identical words may be under a different qualification heading.
             is_or = row.get("compound_operator") == "OR"
             anchor = _source_anchor_bounds(
-                raw_source, span, quote, unique_fallback=is_or and bool(_PHD_FIELD_ALTERNATIVE.fullmatch(quote))
+                raw_source, span, quote, unique_fallback=bool(
+                    _PHD_FIELD_ALTERNATIVE.fullmatch(quote) or _PHD_CURRENT_PURSUIT_CLAUSE.fullmatch(quote)
+                ),
             )
             if anchor is not None:
                 start, end = anchor
@@ -354,6 +383,16 @@ def _source_quotes(job: Mapping[str, Any]) -> list[tuple[str, bool, bool, bool]]
             shared_phd = is_or and _source_proves_shared_doctoral_status(
                 quote, row, children, raw_source, anchor
             )
+            # Newly recognized pursuit wording and field lists do not bypass
+            # full scope even when extraction omitted the OR graph.
+            field_match = _PHD_FIELD_ALTERNATIVE.fullmatch(quote)
+            if not is_or and (field_match or re.search(_PHD_CURRENT_PURSUIT, quote, re.I)):
+                match = field_match or _PHD_CURRENT_PURSUIT_CLAUSE.fullmatch(quote)
+                if (anchor is None or match is None or not _safe_doctoral_fields(match)
+                        or _PHD_AMBIGUOUS_ALT.search(_YEAR_ALTERNATIVE.sub("", quote))
+                        or not _shared_doctoral_requirement_scope(raw_source, *anchor)):
+                    continue
+                shared_phd = bool(field_match)
             result.append((quote, row.get("source_grounding") == "verified", is_or, shared_phd))
     return result
 
@@ -395,7 +434,9 @@ def assess_objective_prerequisites(
         ambiguous_alternative = is_or or bool(_AMBIGUOUS_ALT.search(quote))
         # "or a related field" and "third year or later" are alternatives
         # within the required PhD status, not alternatives to that status.
-        phd_alternative = (is_or and not shared_phd) or bool(_AMBIGUOUS_ALT.search(_YEAR_ALTERNATIVE.sub("", quote)))
+        phd_alternative = (is_or and not shared_phd) or (
+            not shared_phd and bool(_AMBIGUOUS_ALT.search(_YEAR_ALTERNATIVE.sub("", quote)))
+        )
         if _PHD_ENROLMENT.search(quote) and not phd_alternative and not doctorate:
             conflict = verified and university and not unknown_active_level
             add("current_doctorate_enrolment", quote, conflict=conflict,

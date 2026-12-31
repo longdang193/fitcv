@@ -570,3 +570,104 @@ def test_fresh_live_phd_parent_quote_omits_year_suffix(suffix, conflict):
     assert bool(result["rejected"]) is conflict
     if conflict:
         assert result["rejected"][0]["reasons"] == ["objective_credential_conflict"]
+
+# Synthetic equivalents of shared current-enrollment status with a list of
+# academic fields. The source span geometry is verified by production enrichment.
+_PURSUIT_TEXT = "Are currently pursuing a PhD in geology, atmospheric science, cartography, or a closely related field."
+_PURSUIT_FIELDS = ["geology", "atmospheric science", "cartography", "a closely related field"]
+_PURSUIT_PROFILE = {"preferences": {}, "education": [{"degree": "Master of Arts", "end": "Present"}]}
+
+
+def _pursuit_job(source, quote=_PURSUIT_TEXT, fields=_PURSUIT_FIELDS, *, compound=True):
+    from fitcv.enrich import merge_scraped_and_enriched
+
+    start = source.index(quote)
+
+    def clause(value, text, occurrence_id, **kwargs):
+        left = source.index(text, start)
+        record = _clause(text, kind="education", occurrence_id=occurrence_id, value=value, **kwargs)
+        record["source_spans"][0].update(start=left, end=left + len(text))
+        return record
+
+    children = [f"field-{i}" for i in range(len(fields))]
+    parent = clause(quote, quote, "parent", **(
+        {"compound_operator": "OR", "child_occurrence_ids": children} if compound else {}
+    ))
+    records = [parent] + ([
+        clause(f"Current PhD enrolment in {field}", field, child)
+        for field, child in zip(fields, children)
+    ] if compound else [])
+    job = merge_scraped_and_enriched(
+        _job("Research internship", description=source),
+        {"seniority": "entry", "mandatory_clauses": records},
+    )
+    return job
+
+
+@pytest.mark.parametrize("compound", [True, False])
+def test_current_pursuit_shared_field_list_hard_gates_only_known_conflict(compound):
+    job = _pursuit_job("You should apply if you\n" + _PURSUIT_TEXT, compound=compound)
+    assert job["mandatory_clauses"][0]["source_grounding"] == "verified"
+    if compound:
+        assert len(job["mandatory_clauses"]) == 5
+    result = _screen(job, _PURSUIT_PROFILE)
+    assert result["rejected"][0]["reasons"] == ["objective_credential_conflict"]
+    assert result["rejected"][0]["marks"][0]["details"]["requirement"] == "current_doctorate_enrolment"
+
+    unknown = _screen(job, {"preferences": {}, "education": []})
+    assert unknown["passed_records"][0]["marks"][0]["code"] == "objective_credential_review"
+    possible = {"preferences": {}, "education": [
+        {"degree": "Master of Arts", "end": "Present"}, {"degree": "PhD", "end": ""},
+    ]}
+    assert _screen(job, possible)["passed_records"][0]["marks"][0]["code"] == "objective_credential_review"
+    doctoral = {"preferences": {}, "education": [{"degree": "PhD", "end": "Present"}]}
+    assert _screen(job, doctoral)["passed"]
+    assert assess_objective_prerequisites(job, doctoral) == []
+
+
+@pytest.mark.parametrize("source", [
+    "Preferred qualifications:\n- " + _PURSUIT_TEXT,
+    "Preferred qualifications:\n- Research interests\n- " + _PURSUIT_TEXT,
+    "Our last interns " + _PURSUIT_TEXT,
+    _PURSUIT_TEXT + " Applicants with a master's degree may also apply.",
+    _PURSUIT_TEXT + " Applicants without a PhD may apply.",
+    _PURSUIT_TEXT + " (optional).",
+    _PURSUIT_TEXT + "\n(not required).",
+])
+@pytest.mark.parametrize("compound", [True, False])
+def test_current_pursuit_does_not_hard_gate_unproven_modality(source, compound):
+    job = _pursuit_job(source, compound=compound)
+    result = _screen(job, _PURSUIT_PROFILE)
+    assert result["passed"]
+    assert not assess_objective_prerequisites(job, _PURSUIT_PROFILE)
+
+
+@pytest.mark.parametrize("quote,fields", [
+    ("Are currently pursuing a PhD in geology, a master's degree, or a closely related field.",
+     ["geology", "a master's degree", "a closely related field"]),
+    ("Are currently pursuing a PhD in geology, equivalent professional experience, or a closely related field.",
+     ["geology", "equivalent professional experience", "a closely related field"]),
+    ("Are currently pursuing a PhD in geology or a master's degree in cartography.",
+     ["geology", "a master's degree in cartography"]),
+])
+def test_current_pursuit_never_treats_degree_or_experience_as_field_only_or(quote, fields):
+    job = _pursuit_job(quote, quote, fields)
+    assert _screen(job, _PURSUIT_PROFILE)["passed"]
+
+
+def test_current_pursuit_partial_alternative_graph_does_not_prove_shared_status():
+    job = _pursuit_job(_PURSUIT_TEXT)
+    job["mandatory_clauses"][2]["source_grounding"] = "unverified"
+    assert _screen(job, _PURSUIT_PROFILE)["passed"]
+
+
+def test_current_pursuit_without_field_list_and_negation_controls():
+    quote = "Currently pursuing a PhD in ecology"
+    required = _source_job("Research internship", quote, kind="education")
+    assert _screen(required, _PURSUIT_PROFILE)["rejected"][0]["reasons"] == ["objective_credential_conflict"]
+    negated = {**required, "description_cleaned": "You do not need to be " + quote}
+    assert _screen(negated, _PURSUIT_PROFILE)["passed"]
+    optional = {**required, "description_cleaned": "Preferred qualifications:\n- " + quote}
+    assert _screen(optional, _PURSUIT_PROFILE)["passed"]
+    unverified = _source_job("Research internship", quote, kind="education", verified=False)
+    assert _screen(unverified, _PURSUIT_PROFILE)["passed_records"][0]["marks"][0]["code"] == "objective_credential_review"
