@@ -1814,13 +1814,14 @@ def test_shortlist_duty_proof_does_not_promote_transferable_work():
         {"evidence_id": "cross-fragment", "text": "Built dashboards in Power BI. Reviewed Grafana permissions."},
         {"evidence_id": "future", "text": "Planned to conduct market and competitor research."},
         {"evidence_id": "direct", "text": "Conducted market and competitor research."},
+        {"evidence_id": "context", "text": "Supported SOP development and interdepartmental coordination."},
     ]
     profile = {"schema_version": "candidate-profile.v2", "_projected_evidence_pool": [
         {"schema_version": "candidate-evidence.v1", "kind": "project", "source_section": "projects",
          "scoring_context": item["text"], **item} for item in items
     ]}
     job = {"job_url": "job:proof", "title": "Analytics internship", "responsibilities": [
-        "Build dashboards in Grafana", "Conduct market and competitor research",
+        "Build dashboards in Grafana", "Conduct market and competitor research", "Support stakeholder management.",
     ]}
     result, *_ = pipeline_stage_runner._execute_requirement_aware_shortlist_stage(
         run_id="scoped-duty", state={}, profile=profile, passed_jobs=[job],
@@ -1830,6 +1831,7 @@ def test_shortlist_duty_proof_does_not_promote_transferable_work():
     )
     by_word = {row["source_wording"]: row for row in result[0]["coverage"]["states"]}
     assert by_word["Build dashboards in Grafana"]["state"] == "U"
+    assert by_word["Support stakeholder management."]["state"] == "U"
     assert by_word["Conduct market and competitor research"]["state"] == "S"
     assert by_word["Conduct market and competitor research"]["evidence_ids"] == ["direct"]
 

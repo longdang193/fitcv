@@ -517,3 +517,12 @@ def test_validate_public_inputs_accepts_declared_excluded_requirement_id() -> No
     )
 
     assert "unexpected_runtime_requirement_ids:req-excluded" not in validation["errors"]
+
+
+def test_runtime_oracle_assignments_include_context_without_mutating_direct_proof() -> None:
+    direct = {"selected": {"req-1": ["ev-direct"]}}
+    context = {"selected": {"req-1": ["ev-context"], "req-2": ["ev-transfer"]}}
+    assignments = evaluator._merge_evidence_assignments(direct, context, "selected")
+    assert assignments == {"req-1": {"ev-direct", "ev-context"}, "req-2": {"ev-transfer"}}
+    assert direct == {"selected": {"req-1": ["ev-direct"]}}
+    assert context["selected"]["req-2"] == ["ev-transfer"]

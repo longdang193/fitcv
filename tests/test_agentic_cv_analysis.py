@@ -211,6 +211,28 @@ def test_responsibility_direct_support_reaches_requirement_coverage() -> None:
     assert coverage[0]["supporting_evidence_ids"] == ["ev-sql"]
 
 
+def test_contextual_selection_cannot_become_stage7_direct_support() -> None:
+    from fitcv.evidence import retrieve_evidence_bundle
+
+    job = {
+        "responsibilities": ["Support stakeholder management."],
+        "responsibility_entities": [{"source_requirement_id": "req-duty", "text": "Support stakeholder management."}],
+    }
+    item = {"evidence_id": "transfer", "schema_version": "candidate-evidence.v1", "kind": "project",
+            "source_section": "projects", "text": "Supported SOP development and interdepartmental coordination.",
+            "scoring_context": "Supported SOP development and interdepartmental coordination."}
+    profile = {"schema_version": "candidate-profile.v2", "_projected_evidence_pool": [item]}
+    bundle = retrieve_evidence_bundle(profile, job, top_k=1, config={})
+    assert bundle["responsibility_context"]["selected"] == {"req-duty": ["transfer"]}
+    assert bundle["requirement_support"]["responsibility"]["selected"] == {}
+    result = _build_requirement_coverage(job, bundle["selected_evidence"], gap_summary={},
+                                         evidence_selection_summary=bundle, config={})[0]
+    assert result["selected_support"] != "verified"
+    assert result["support_method"] == "none"
+    assert result["supporting_evidence_ids"] == []
+    assert result["evidence_support_count"] == 0
+
+
 def test_loose_routes_project_backed_experience_gap_as_stretch() -> None:
     profile = {
         "name": "Candidate",

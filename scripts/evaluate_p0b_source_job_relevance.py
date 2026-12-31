@@ -667,6 +667,14 @@ def _runtime_telemetry_summary(job_telemetry: list[dict[str, Any]]) -> dict[str,
     }
 
 
+def _merge_evidence_assignments(direct: dict, context: dict, field: str) -> dict[str, set[str]]:
+    result: dict[str, set[str]] = {}
+    for mapping in (direct, context):
+        for key, values in dict(mapping.get(field) or {}).items():
+            result.setdefault(key, set()).update(values)
+    return result
+
+
 def evaluate_runtime_corpus(
     projection_path: Path,
     evidence_link_review_path: Path,
@@ -689,6 +697,7 @@ def evaluate_runtime_corpus(
             "schema_version": "p0b.runtime_acceptance.v2",
             **_evaluation_provenance(),
             "prediction_source": "fitcv.retrieve_evidence_bundle",
+            "assignment_scope": "direct_or_transferable_evidence_not_verified_duty_proof",
             "validation": {key: value for key, value in validation.items() if key not in {"projection_by_id", "review_ids", "selected_pairs", "accepted_pairs", "oracle_by_pair"}},
             "eligible": False,
             "status": "not_promotable",
@@ -718,8 +727,13 @@ def evaluate_runtime_corpus(
         }
         bundle = retrieve_evidence_bundle(profile, job_context, top_k=top_k, config=config)
         responsibility = dict((bundle.get("requirement_support") or {}).get("responsibility") or {})
-        pool = {key: set(value) for key, value in dict(responsibility.get("pool") or {}).items()}
-        selected = {key: set(value) for key, value in dict(responsibility.get("selected") or {}).items()}
+        context = dict(bundle.get("responsibility_context") or {})
+        # The frozen human-reviewed oracle accepts source-backed transferable
+        # evidence, partial skill components and related coursework as well as
+        # direct evidence. It is an evidence-assignment benchmark, not a proof
+        # that a specific duty was previously performed.
+        pool = _merge_evidence_assignments(responsibility, context, "pool")
+        selected = _merge_evidence_assignments(responsibility, context, "selected")
         for requirement_id, evidence_ids in pool.items():
             candidate_support.setdefault(requirement_id, set()).update(evidence_ids)
         for requirement_id, evidence_ids in selected.items():
@@ -731,6 +745,8 @@ def evaluate_runtime_corpus(
             "selected_evidence_ids": list(bundle.get("selected_evidence_ids") or []),
             "candidate_support": {key: sorted(value) for key, value in pool.items()},
             "selected_support": {key: sorted(value) for key, value in selected.items()},
+            "direct_support": {field: dict(responsibility.get(field) or {}) for field in ("pool", "selected")},
+            "contextual_evidence": {field: dict(context.get(field) or {}) for field in ("pool", "selected")},
             "stage_traces": dict(bundle.get("stage_traces") or {}),
             "runtime_telemetry": dict(bundle.get("runtime_telemetry") or {}),
         })
@@ -740,6 +756,25 @@ def evaluate_runtime_corpus(
         selected_support,
         explicitly_excluded_requirement_ids=set(validation["explicitly_excluded_requirement_ids"]),
     )
+    # Report what the judged assignments actually are; do not relabel
+    # contextual evidence as verified duty support in telemetry or the oracle.
+    oracle_pairs = set(validation["oracle_by_pair"])
+    direct_pairs = {
+        f"{requirement_id}::{evidence_id}"
+        for output in job_outputs
+        for requirement_id, evidence_ids in output["direct_support"]["selected"].items()
+        for evidence_id in evidence_ids
+    }
+    context_pairs = {
+        f"{requirement_id}::{evidence_id}"
+        for output in job_outputs
+        for requirement_id, evidence_ids in output["contextual_evidence"]["selected"].items()
+        for evidence_id in evidence_ids
+    }
+    assignment_counts = {
+        "direct_selected_oracle_pairs": len(direct_pairs & oracle_pairs),
+        "contextual_selected_oracle_pairs": len(context_pairs & oracle_pairs),
+    }
     telemetry = _runtime_telemetry_summary(
         [dict(output.get("runtime_telemetry") or {}) for output in job_outputs]
     )
@@ -758,6 +793,7 @@ def evaluate_runtime_corpus(
         "schema_version": "p0b.runtime_acceptance.v2",
         **_evaluation_provenance(),
         "prediction_source": "fitcv.retrieve_evidence_bundle",
+        "assignment_scope": "direct_or_transferable_evidence_not_verified_duty_proof",
         "code_sha": subprocess.check_output(["git", "rev-parse", "HEAD"], text=True, cwd=REPO_ROOT).strip(),
         "policy_sha256": _sha256_file(policy_path),
         "projection_sha256": _sha256_file(projection_path),
@@ -765,6 +801,7 @@ def evaluate_runtime_corpus(
         "top_k": top_k,
         "validation": {key: value for key, value in validation.items() if key not in {"projection_by_id", "review_ids", "selected_pairs", "accepted_pairs", "oracle_by_pair"}},
         "metrics": metrics,
+        "assignment_counts": assignment_counts,
         "telemetry": telemetry,
         "gates": gates,
         "job_outputs": job_outputs,

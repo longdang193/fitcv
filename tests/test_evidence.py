@@ -2110,6 +2110,53 @@ def test_retrieve_evidence_bundle_emits_responsibility_scoped_selected_support()
     assert selected["req-dashboard"] == ["ev-dashboard"]
 
 
+def test_contextual_assignments_preserve_direct_proof_priority_and_diagnostics() -> None:
+    profile = _cached_evidence_profile(
+        _cached_evidence_item("ev-context", [], "Supported SOP development and interdepartmental coordination."),
+        _cached_evidence_item("ev-direct", ["SQL"], "Built SQL pipelines."),
+    )
+    job = {
+        "responsibilities": ["Support stakeholder management.", "Build SQL pipelines"],
+        "responsibility_entities": [
+            {"source_requirement_id": "context", "text": "Support stakeholder management."},
+            {"source_requirement_id": "direct", "text": "Build SQL pipelines"},
+        ],
+    }
+    config = {"cv_analysis": {"semantic_alignment": {"enabled": False, "channel_pool_size": 2},
+                              "diagnostics": {"full_stage_traces": True}}}
+    one = retrieve_evidence_bundle(profile, job, top_k=1, config=config)
+    assert one["selected_evidence_ids"] == ["ev-direct"]
+    two = retrieve_evidence_bundle(profile, job, top_k=2, config=config)
+    assert two["requirement_support"]["responsibility"]["selected"] == {"direct": ["ev-direct"]}
+    assert two["responsibility_context"]["selected"] == {"context": ["ev-context"]}
+    picked = next(item for item in two["selected_evidence"] if item["evidence_id"] == "ev-context")
+    assert picked["contextual_requirement_ids"] == ["context"]
+    assert picked["supported_requirement_ids"] == []
+    assert picked["responsibility_requirement_ids"] == []
+    assert picked.get("support_state") != "supported"
+    assert two["stage_traces"]["assignment"] == ["direct::ev-direct"]
+    assert two["stage_traces"]["verification"] == ["direct::ev-direct"]
+    assert two["runtime_telemetry"]["counts"]["assigned"] == 1
+    assert two["runtime_telemetry"]["counts"]["verified"] == 1
+    shortlist = retrieve_evidence_bundle(profile, job, top_k=2, config={**config, "_shortlist_assessment": True})
+    assert "responsibility_context" not in shortlist
+    assert all(not item["contextual_requirement_ids"] for item in shortlist["assessment_candidates"])
+    assert "context" not in shortlist["requirement_support"]["responsibility"]["canonical"]
+
+
+def test_contextual_assignments_require_source_fragment_and_named_scope() -> None:
+    for requirement, text, metadata in (
+        ("You reach for a tool instead of grinding manually. We work with Claude Code daily.",
+         "Built a cloud-based machine-learning workflow.", {}),
+        ("Support stakeholder management.", "Built SQL pipelines.",
+         {"role": "Support stakeholder management", "name": "Managed stakeholder coordination"}),
+    ):
+        result = evidence_module._assess_responsibility_support(requirement, text, metadata)
+        assert result["candidate_match"] is True
+        assert result["contextual_match"] is False
+        assert result["verified_support"] is False
+
+
 def test_retrieve_evidence_bundle_uses_semantic_alignment_for_paraphrased_matches(monkeypatch) -> None:
     profile = {
         "preferences": {
@@ -3149,7 +3196,7 @@ def test_pre_migration_run_snapshot_retains_its_retrieval_contract_fingerprint()
 
     contract = evidence_module.build_cv_analysis_contract_fingerprint(snapshot)
 
-    assert contract["fingerprint"] == "b204c84cdea83a6a57341516b0f94cd7d410a43453242a03e81c23c2d4b9d8c7"
+    assert contract["fingerprint"] == "1338c1e849d5b006a78ad33052bbc07726d688af5584225706ef61ff656e7fd3"
     assert contract["payload"]["experience_evidence_mode"] == "strict"
     assert contract["payload"]["semantic_alignment"]["enabled"] is False
     assert contract["payload"]["selection_policy"]["requirement_gain_weight"] == 0.0
@@ -3529,7 +3576,7 @@ def test_cv_analysis_contract_rejects_v2_requirement_support_policy_fingerprint(
     legacy_payload["requirement_support_policy_version"] = "requirement-support-v2"
     legacy_fingerprint = evidence_module._stable_json_fingerprint(legacy_payload)
 
-    assert current["payload"]["requirement_support_policy_version"] == "requirement-support-v7"
+    assert current["payload"]["requirement_support_policy_version"] == "requirement-support-v8"
     assert current["fingerprint"] != legacy_fingerprint
 
 
