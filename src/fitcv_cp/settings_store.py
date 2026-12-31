@@ -322,6 +322,21 @@ def mutate_settings_atomically(
                     canonical_changes,
                     current_settings=candidate_overrides,
                 )
+                # Invalidate the historical embedding proof only if its saved
+                # execution contract changed, atomically with the settings write.
+                from fitcv_cp.embedding_verification import (
+                    EMBEDDING_CONTRACT_KEYS,
+                    embedding_contract,
+                    invalidate_embedding_verification_in_transaction,
+                )
+
+                if EMBEDDING_CONTRACT_KEYS & (set(canonical_changes) | canonical_resets):
+                    try:
+                        previous = merge_and_validate_settings({}, current_settings=active)
+                    except (TypeError, ValueError):
+                        previous = active
+                    if embedding_contract(previous) != embedding_contract(effective):
+                        invalidate_embedding_verification_in_transaction(conn)
                 if canonical_resets:
                     keys_to_delete = {
                         key

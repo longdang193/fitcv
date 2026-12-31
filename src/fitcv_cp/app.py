@@ -243,6 +243,7 @@ from fitcv_cp.settings_schema import (
     validate_settings,
 )
 from fitcv_cp.semantic_embedding_readiness import build_semantic_embedding_readiness
+from fitcv_cp.embedding_verification import load_embedding_verification
 
 # Back-compat module-level store symbols (tests + patch surfaces).
 insert_run = sqlite_store_module.insert_run
@@ -8663,7 +8664,7 @@ def create_app(
                 for key in pipeline_owned_keys
             },
             "effective_cv_workflow": "langgraph",
-            "embedding_readiness": build_semantic_embedding_readiness(effective),
+            "embedding_readiness": build_semantic_embedding_readiness(effective, verification=load_embedding_verification()),
             "disabled_reasons": settings_disabled_reasons(effective),
             "warnings": derive_settings_warnings(effective),
             "validation_errors": validation_errors,
@@ -14576,12 +14577,18 @@ def create_app(
     def save_embedding_credential(body: EmbeddingCredentialInput) -> dict:
         from fitcv.embedding_credentials import EMBEDDING_CREDENTIAL_ID
         from fitcv_cp.local_credentials import set_credential
+        from fitcv_cp.embedding_verification import (
+            CREDENTIAL_LOCK, clear_credential_binding, invalidate_embedding_verification,
+        )
 
         secret = body.api_key.get_secret_value().strip()
         if not secret or len(secret) > 4096:
             raise ApiError(422, "invalid_embedding_credential", "Enter a valid non-empty embedding API key.")
         try:
-            set_credential(EMBEDDING_CREDENTIAL_ID, secret)
+            with CREDENTIAL_LOCK:
+                invalidate_embedding_verification()
+                clear_credential_binding()
+                set_credential(EMBEDDING_CREDENTIAL_ID, secret)
         except Exception:
             raise ApiError(503, "credential_store_failed", "Local credential storage is unavailable.") from None
         return _data_response({"saved": True})
@@ -14590,9 +14597,15 @@ def create_app(
     def remove_embedding_credential() -> dict:
         from fitcv.embedding_credentials import EMBEDDING_CREDENTIAL_ID
         from fitcv_cp.local_credentials import delete_credential
+        from fitcv_cp.embedding_verification import (
+            CREDENTIAL_LOCK, clear_credential_binding, invalidate_embedding_verification,
+        )
 
         try:
-            delete_credential(EMBEDDING_CREDENTIAL_ID)
+            with CREDENTIAL_LOCK:
+                invalidate_embedding_verification()
+                clear_credential_binding()
+                delete_credential(EMBEDDING_CREDENTIAL_ID)
         except Exception:
             raise ApiError(503, "credential_store_failed", "Local credential storage is unavailable.") from None
         return _data_response({"removed": True})
@@ -14600,8 +14613,19 @@ def create_app(
     @app.post("/settings/embedding/actions/test")
     def test_embedding_connection() -> dict:
         import copy
+        from fitcv.embedding_credentials import resolve_gemini_embedding_credential
         from fitcv_cp.embedding_configuration import test_saved_embedding_connection
+        from fitcv_cp.embedding_verification import (
+            CREDENTIAL_LOCK, begin_embedding_verification, credential_revision,
+            record_embedding_verification,
+        )
 
+        # Capture the generation before reading the saved settings. A relevant
+        # settings/credential change during the probe invalidates the result.
+        try:
+            generation = begin_embedding_verification()
+        except sqlite3.Error:
+            raise ApiError(503, "embedding_verification_storage_unavailable", "Could not prepare the saved embedding test. Check local storage and retry.") from None
         resource = _pipeline_settings_resource(load_active_settings())
         config = copy.deepcopy(baseline_config)
         values = resource["values"]
@@ -14611,7 +14635,31 @@ def create_app(
             key: value for key, value in values.items()
             if key.startswith("evidence_retrieval.semantic_alignment.")
         })
-        return _data_response({**test_saved_embedding_connection(values, config), "revision": resource["revision"]})
+        readiness = resource["embedding_readiness"]
+        revision = resource["revision"]
+        online = readiness.get("mode") == "online"
+        binding = None
+        if not readiness.get("degradation_reason") and values.get("evidence_retrieval.semantic_alignment.enabled") is not False:
+            if online:
+                with CREDENTIAL_LOCK:
+                    secret, _ = resolve_gemini_embedding_credential(allow_environment=False)
+                    binding = credential_revision(secret, create=True)
+                if binding is None:
+                    return _data_response({"verified": False, "detail": "Could not record embedding credential verification. Check local credential storage and retry.", "revision": revision})
+            result = test_saved_embedding_connection(values, config)
+            with CREDENTIAL_LOCK:
+                if online:
+                    current_secret, _ = resolve_gemini_embedding_credential(allow_environment=False)
+                    if credential_revision(current_secret) != binding:
+                        return _data_response({"verified": False, "detail": "Embedding credential changed during the test. Review the saved configuration and retry.", "revision": revision})
+                try:
+                    recorded = record_embedding_verification(generation, values, binding, result)
+                except sqlite3.Error:
+                    return _data_response({"verified": False, "detail": "Embedding test finished, but its result could not be saved. Check local storage and retry.", "revision": revision})
+                if not recorded:
+                    return _data_response({"verified": False, "detail": "Embedding configuration changed during the test or a newer test started. Review the saved configuration and retry.", "revision": revision})
+            return _data_response({**result, "revision": revision})
+        return _data_response({**test_saved_embedding_connection(values, config), "revision": revision})
 
     @app.get("/settings/pipeline")
     def get_pipeline_settings(request: Request, response: Response) -> dict:
