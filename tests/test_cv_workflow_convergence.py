@@ -230,3 +230,19 @@ def test_empty_focus_false_correction_is_not_silently_approved(isolated_workflow
     # No invented certificate content, no second Validator for an unchanged
     # draft, and no fabricated acceptance when the model ignores instructions.
     assert calls == ["research", "compose", "validate", "compose"]
+
+def test_qualified_experience_and_generic_transfer_tail_can_fit_without_dropping_facts():
+    summary = (
+        "M.Sc. student in Information Systems and Business Analytics with four years of commercial and consumer research experience "
+        "spanning market analysis, product launches, KPI reporting, and cross-functional work. Built weekly "
+        "dashboards tracking sales KPIs across 12 regional markets and used SQL analysis to inform campaign "
+        "budget decisions, bringing relevant analytical experience to Product Market Management."
+    )
+    original = _document(summary)
+    assert len(summary.split()) == 54
+    compact = runtime.compact_overlong_summary(original)
+    assert check_template_markdown(compact) == []
+    assert "four years' commercial and consumer research experience" in compact
+    assert "12 regional markets" in compact and "used SQL analysis to inform campaign budget decisions" in compact
+    assert "transferable to Product Market Management" in compact
+    assert original.split("\n\n## Experience")[1] == compact.split("\n\n## Experience")[1]

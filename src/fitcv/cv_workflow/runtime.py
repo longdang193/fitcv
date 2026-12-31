@@ -513,13 +513,21 @@ def compact_overlong_summary(markdown: str) -> str:
         r"\1, experienced in", original,
     )
     condensed = re.sub(
-        r"(\bwith (?:\d+|one|two|three|four|five|six|seven|eight|nine|ten) years) of experience\b",
-        r"\1' experience", condensed,
+        r"(\bwith (?:\d+|one|two|three|four|five|six|seven|eight|nine|ten) years) of "
+        r"((?:[A-Za-z-]+ ){0,6}experience)\b",
+        r"\1' \2", condensed,
     )
     # The aspiration remains explicit; the preceding clause already names the
     # strengths to which this conventional anaphoric phrase refers.
     condensed = condensed.replace("; seeks to contribute these strengths to ", "; seeks to contribute to ")
     condensed = re.sub(r"\bin order to\b", "to", condensed)
+    # A trailing transfer statement can be compacted without deleting a
+    # factual claim. Require the previous sentence to explicitly describe
+    # analysis and the destination to be a simple title, not a clause.
+    tail = re.search(r", bringing relevant analytical experience to "
+                     r"([A-Z][A-Za-z-]*(?: [A-Z][A-Za-z-]*){0,7})\.$", condensed)
+    if tail and re.search(r"\b(?:analysis|analytical)\b", condensed[:tail.start()]):
+        condensed = condensed[:tail.start()] + "; transferable to " + tail[1] + "."
     if len(condensed.split()) > 50 or condensed == original:
         return markdown
     return markdown[:match.start(1)] + condensed + markdown[match.end(1):]
@@ -675,7 +683,7 @@ def cv_workflow_contract_fingerprints(config: dict[str, Any]) -> dict[str, str]:
         name: hashlib.sha256((prompt_dir / filename).read_bytes()).hexdigest()
         for name, filename in _cv_prompt_resource_files(config).items()
     })
-    prompt_hashes["verification_contract"] = "cv_workflow_verification_v4_revision_convergence"
+    prompt_hashes["verification_contract"] = "cv_workflow_verification_v5_revision_convergence"
     return prompt_hashes
 
 
