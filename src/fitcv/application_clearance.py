@@ -7,6 +7,7 @@ closed to manual review; an optional note never proves candidate eligibility.
 """
 from __future__ import annotations
 
+import html
 import json
 import re
 from collections.abc import Mapping, Sequence
@@ -104,13 +105,38 @@ _DOCUMENT_REQUEST_CONTEXT = re.compile(
 )
 
 
+# German separable imperative: "lade ... hoch". Require either a direct
+# upload instruction or explicit application context, and an additional
+# document (named, or explicitly in addition to the CV). A CV-only upload
+# isn't an additional application-material requirement.
+_DE_UPLOAD_INSTRUCTION = re.compile(
+    r"^(?:bitte\s+)?(?:lade|ladet|laden sie)\s+(?:bitte\s+)?(?:dein\w*|ihr\w*)\b|"
+    r"\b(?:bewirb dich|bewerben sie sich|bewerbung)\b.{0,100}\b(?:lade|ladet|laden sie)\b",
+    re.I,
+)
+_DE_ADDITIONAL_UPLOAD = re.compile(
+    r"\b(?:lade|ladet|laden sie)\b.{0,180}?\b"
+    r"(?:(?:lebenslauf|cv)\b.{0,45}?\b(?:und|sowie)\s+(?:relevante\s+|weitere\s+|deine\s+|ihre\s+)*bewerbungsunterlagen|"
+    r"zeugnisse?|notenspiegel|anschreiben|motivationsschreiben|immatrikulationsbescheinigung|studienbescheinigung)"
+    r"\b.{0,70}?\bhoch\b",
+    re.I,
+)
+_DE_UPLOAD_OPTIONAL = re.compile(r"\b(?:kein\w*|nicht|ohne|falls vorhanden|wenn vorhanden|wenn angefordert|bei bedarf)\b", re.I)
+
+
+def _german_additional_document_request(clause: str) -> bool:
+    return bool(_DE_UPLOAD_INSTRUCTION.search(clause) and _DE_ADDITIONAL_UPLOAD.search(clause)
+                and not _DE_UPLOAD_OPTIONAL.search(clause))
+
+
 def _document_source_quotes(raw_source: str) -> list[str]:
     # Keep the whole attested instruction, including its scope, rather than a
     # regex substring that could discard a preceding negation. A duty such as
     # 'prepare employer materials including cover letters' is not a request.
     return list(dict.fromkeys(
         clause for clause in _source_segments(raw_source)
-        if _DOCUMENT_REQUEST.search(clause) and _DOCUMENT_REQUEST_CONTEXT.search(clause)
+        if ((_DOCUMENT_REQUEST.search(clause) and _DOCUMENT_REQUEST_CONTEXT.search(clause))
+            or _german_additional_document_request(clause))
         and not _nonmandatory_source(clause)
     ))
 
@@ -292,6 +318,108 @@ def _unresolved_source_scope(job: Mapping[str, Any], raw_source: str) -> bool:
     return False
 
 
+_VAGUE_LANGUAGE_NOTE_WORDS = _ROUTINE_WORDS | frozenset("""
+cv records shown shows states posting asks while although but criterion criteria
+prerequisite wording defect honest honesty german english mandarin chinese
+confident confidence fluent fluency basic intermediate good very strong
+proficiency qualitative cefr ranking fit consideration explicit
+requirement employer's b1 b2 a1 a2 c1 c2 specified determine
+""".split())
+_CEFR_TOKEN = re.compile(r"(?<!\w)[ABC][12](?!\w)", re.I)
+# A common German communication lead-in may precede a self-contained
+# qualitative language list; accept only this narrow grammar, not arbitrary
+# chopped mixed qualifications or certificate/duration conditions.
+_COMMUNICATION_LEAD_IN = re.compile(
+    r"Kommunikation:\s*du kommunizierst (?:klar|freundlich|offen|verständlich)"
+    r"(?:\s+und\s+(?:klar|freundlich|offen|verständlich))?"
+    r"(?:,\s*fragst nach)?\s+und bringst",
+    re.I,
+)
+
+
+def _qualitative_language_quote_is_complete(source: str, quote: str, language: str) -> bool:
+    from fitcv.language_requirements import language_only_requirement_wording
+    from fitcv.shortlist_non_core import _quote_context_matches
+    from fitcv.source_clause_context import source_clause_context
+
+    if source.count(quote) != 1 or _CEFR_TOKEN.search(quote):
+        return False
+    start = source.index(quote)
+    context = source_clause_context(source, start, start + len(quote))
+    # Do not let a clipped or soft-wrapped explicit level be treated as vague.
+    if _CEFR_TOKEN.search(context.prefix + quote + context.suffix) or _CEFR_TOKEN.search(context.next_line):
+        return False
+    if _quote_context_matches(quote, source, language, "required"):
+        return True
+    if (not _COMMUNICATION_LEAD_IN.fullmatch(context.prefix.strip())
+            or context.unsafe_wrapped_scope(required=True, terminated=False)):
+        return False
+    suffix = context.suffix.strip().rstrip(".!?;")
+    if not re.search(r"\bmit$", suffix, re.I):
+        return False
+    whole_language_phrase = quote + " " + re.sub(r"\bmit$", "", suffix, flags=re.I).strip()
+    return (not _CEFR_TOKEN.search(whole_language_phrase)
+            and language_only_requirement_wording(whole_language_phrase, language, allow_coordinated=True))
+
+
+def _vague_language_advisory(
+    job: Mapping[str, Any], message: str, raw_sources: Sequence[str], topics: Sequence[str],
+    matches: Sequence[Mapping[str, Any]],
+) -> tuple[str, str] | None:
+    """A cited qualitative language member is ranking advice, not a CV hold.
+
+    Keep source evidence and the original note. Do not waive explicit CEFR
+    levels, documentary proof, mixed notes, ambiguous/truncated source scope,
+    or unknown language extraction.
+    """
+    from fitcv.application_requirement_proof import citation_parts
+    from fitcv.language_requirements import (
+        canonical_language_name, language_mentioned, language_only_requirement_wording,
+        mentioned_language_names, qualitative_language_level,
+    )
+
+    citation = citation_parts(message)
+    if list(topics) != ["language"] or not citation:
+        return None
+    body, quote = citation
+    if not any(_text(m.get("quote")).casefold() == quote.casefold() for m in matches):
+        return None
+    words = set(re.findall(r"[\w]+(?:'[\w]+)?", body.casefold().replace("’", "'")))
+    if words - _VAGUE_LANGUAGE_NOTE_WORDS:
+        return None
+    names = mentioned_language_names(body)
+    # Avoid suppressing a mixed note about language and another qualification.
+    if len(names) != 1 or len({level.casefold() for level in _CEFR_TOKEN.findall(body)}) > 1 or re.search(
+        r"\b(?:certificate|certificates|transcript|documentation|degree|experience|professional|eligibility|employment|claims?|claiming|"
+        r"enrol[l]?ment|work permit|authorization|availability|willingness|salary|relocation|proof)\b",
+        body, re.I,
+    ):
+        return None
+    for row in job.get("language_requirements") or []:
+        if not isinstance(row, Mapping) or row.get("extraction_status") != "complete" or row.get("requirement_type") != "required":
+            continue
+        language = canonical_language_name(row.get("language"))
+        if (not language_mentioned(body, language) or row.get("expected_level") not in (None, "", "unspecified")
+                or not language_only_requirement_wording(quote, language)
+                or qualitative_language_level(quote, language) not in {"basic", "good", "very_good", "confident", "fluent"}):
+            continue
+        if not any(isinstance(span, Mapping) and span.get("source_field") == "description"
+                   and span.get("text") == quote for span in row.get("evidence") or []):
+            continue
+        # The cleaned description may restore line breaks in an otherwise
+        # identical source. Independently distinct descriptions must agree.
+        seen = set()
+        scopes = []
+        for source in raw_sources:
+            identity = re.sub(r"\s+", "", html.unescape(source))
+            if identity not in seen:
+                seen.add(identity)
+                scopes.append(_qualitative_language_quote_is_complete(source, quote, language))
+        if scopes and all(scopes):
+            return language, quote
+    return None
+
+
 def assess_application_requirements(
     job: Mapping[str, Any], notes: Sequence[str], objective_notes: Sequence[str] = (),
     *, candidate_profile: Mapping[str, Any] | None = None,
@@ -400,6 +528,21 @@ def assess_application_requirements(
                 and _conditional_enrollment_advisory(message)):
             classification = "informational"
             reason = "conditional_enrollment_document_not_requested_by_posting"
+        if note not in objectives and note not in document_notes and (
+            advisory := _vague_language_advisory(job, message, raw_sources, topics, matches)
+        ):
+            language, quote = advisory
+            assessments.append({
+                "reported_message": note,
+                "message": f"The posting states a qualitative {language} language expectation. "
+                           "This is a ranking fit consideration, not a verified CEFR threshold. "
+                           "Source requirement: " + quote,
+                "classification": "informational",
+                "reason": "ranking_only_qualitative_language",
+                "topics": topics,
+                "source_evidence": matches,
+            })
+            continue
         if (candidate_proof is not None and note not in objectives and note not in document_notes
                 and classification != "informational"
                 and (proof := candidate_proof.met_note(note)) is not None):
@@ -474,10 +617,10 @@ def application_requirement_fields(assessments: Sequence[Mapping[str, Any]]) -> 
 
 
 def update_application_warnings(warnings: Sequence[str], assessments: Sequence[Mapping[str, Any]]) -> list[str]:
-    """Keep the original met-note in proof metadata, not as a contradictory visible warning."""
+    """Keep superseded notes in proof metadata, not as contradictory visible warnings."""
     superseded = {
         item.get("reported_message") for item in assessments
-        if item.get("reason") == "verified_candidate_requirement_met"
+        if item.get("reason") in {"verified_candidate_requirement_met", "ranking_only_qualitative_language"}
     }
     result = [warning for warning in warnings if warning not in superseded]
     result.extend(item["message"] for item in assessments if item["message"] not in result)

@@ -323,3 +323,118 @@ def test_unverified_cited_requirement_is_not_a_generic_advisory():
     note = "Work authorization is not established by the supplied profile. Source requirement: work authorization."
     fields = _classify("Analyze data.", [note])
     assert fields["application_requirements"] == [note]
+
+
+def _vague_language(quote="sicheres Deutsch", name="German"):
+    return {
+        "language": name, "expected_level": "unspecified", "qualitative_level": "confident",
+        "requirement_type": "required", "extraction_status": "complete",
+        "evidence": [{"source_field": "description", "text": quote}],
+    }
+
+
+def test_cited_vague_language_is_ranking_advice_not_submission_hold():
+    from fitcv.application_clearance import update_application_warnings
+
+    quote = "sicheres Deutsch"
+    source = (
+        "Kommunikation: Du kommunizierst klar und freundlich, fragst nach und bringst "
+        "sicheres Deutsch und gutes Englisch mit\n"
+        "Weitere Anforderungen: Kenntnisse in Tabellenkalkulation"
+    )
+    note = (
+        "The CV records German as intermediate, while the posting asks for confident German. "
+        "The supplied information does not establish whether the recorded level meets "
+        "the employer's criterion; this is an application prerequisite, not a CV wording defect. "
+        'Source requirement: "sicheres Deutsch"'
+    )
+    other = "The supplied profile does not establish spreadsheet experience."
+    job = {"description_cleaned": source,
+           "language_requirements": [_vague_language(quote), _vague_language("gutes Englisch", "English")]}
+    rows = assess_application_requirements(job, [note, other])
+    fields = application_requirement_fields(rows)
+    assert fields["application_requirements"] == [other]
+    assert len(fields["application_informational_warnings"]) == 1
+    assessment = rows[0]
+    assert assessment["classification"] == "informational"
+    assert assessment["reason"] == "ranking_only_qualitative_language"
+    assert assessment["source_evidence"] == [{"quote": quote, "occurrence_id": ""}]
+    assert assessment["reported_message"] == note
+    assert "ranking fit consideration" in assessment["message"]
+    assert note not in update_application_warnings([note, other], rows)
+    # Reuse of the already-rendered informational message stays informational.
+    reused = assess_application_requirements(job, [assessment["message"]])
+    assert reused[0]["classification"] == "informational"
+    assert reused[0]["message"] == assessment["message"]
+    assert _cv_review_state(fit_classification="strong", generation_status="generated", has_content=True,
+                            has_application_requirements=bool(application_requirement_fields(reused)["application_requirements"])) == "approved"
+
+
+@pytest.mark.parametrize("source,note,language", [
+    ("Qualifications:\n- Good German skills.", "The CV records German as intermediate. Source requirement: Good German skills",
+     _vague_language("Good German skills")),
+    ("Qualifications:\n- Sicheres Deutsch.", "The CV records German as intermediate. Source requirement: Sicheres Deutsch",
+     _vague_language("Sicheres Deutsch")),
+])
+def test_simple_vague_language_advisories_stay_informational(source, note, language):
+    fields = _classify(source, [note], language=[language])
+    assert not fields["application_requirements"]
+    assert fields["application_requirement_assessments"][0]["reason"] == "ranking_only_qualitative_language"
+
+
+@pytest.mark.parametrize("source,note", [
+    ("sicheres Deutsch und Python", "German is recorded as intermediate. Source requirement: sicheres Deutsch"),
+    ("sicheres Deutsch B2", "German is recorded as intermediate. Source requirement: sicheres Deutsch"),
+    ("sicheres Deutsch\nC1", "German is recorded as intermediate. Source requirement: sicheres Deutsch"),
+    ("sicheres Deutsch mit Sprachzertifikat", "German is recorded as intermediate. Source requirement: sicheres Deutsch"),
+    ("sicheres Deutsch", "German proficiency and Python experience are not established. Source requirement: sicheres Deutsch"),
+    ("sicheres Deutsch", "German proficiency and work authorization are not established. Source requirement: sicheres Deutsch"),
+    ("sicheres Deutsch", "German proficiency and a driving license are not established. Source requirement: sicheres Deutsch"),
+    ("sicheres Deutsch", "German proficiency is not established by the profile; verify these separately."),
+    ("sicheres Deutsch", "The CV claims fluent German but the level is intermediate. Source requirement: sicheres Deutsch"),
+    ("sicheres Deutsch", "German B1 is rendered as C1. Source requirement: sicheres Deutsch"),
+    ("sicheres Deutsch\nLevel: C1", "German is recorded as intermediate. Source requirement: sicheres Deutsch"),
+])
+def test_vague_language_never_waives_mixed_explicit_or_unattested_notes(source, note):
+    fields = _classify(source, [note], language=[_vague_language()])
+    assert fields["application_requirements"] == [note]
+    assert not fields["application_informational_warnings"]
+
+
+def test_vague_language_qualifier_not_waived_if_raw_source_has_explicit_level():
+    note = "German is recorded as intermediate. Source requirement: sicheres Deutsch"
+    job = {"description_cleaned": "sicheres Deutsch", "raw_description": "sicheres Deutsch C1",
+           "language_requirements": [_vague_language()]}
+    fields = application_requirement_fields(assess_application_requirements(job, [note]))
+    assert fields["application_requirements"] == [note]
+
+
+@pytest.mark.parametrize("source", [
+    "Bitte bewirb dich online und lade deinen Lebenslauf sowie relevante Bewerbungsunterlagen hoch.",
+    "Bitte lade deinen Lebenslauf und weitere Bewerbungsunterlagen hoch.",
+    "Bitte lade deine Zeugnisse hoch.",
+    "Laden Sie bitte Ihre Zeugnisse hoch.",
+])
+def test_german_separable_upload_with_additional_material_is_review_only(source):
+    fields = _classify(source, [])
+    assert len(fields["application_requirements"]) == 1
+    row = fields["application_requirement_assessments"][0]
+    assert row["reason"] == "explicit_application_document_instruction"
+    assert row["classification"] == "source_required_review"
+    assert row["source_evidence"][0]["quote"] == source
+    # The note cites what is actually requested, not an invented document.
+    assert row["message"] == "Confirm the application materials requested in the posting. Source requirement: " + source
+    assert _cv_review_state(fit_classification="strong", generation_status="generated", has_content=True,
+                            has_application_requirements=True) == "manual_required"
+
+
+@pytest.mark.parametrize("source", [
+    "Bitte bewirb dich online und lade deinen Lebenslauf hoch.",
+    "Bitte lade deinen Lebenslauf und relevante Bewerbungsunterlagen hoch, falls vorhanden.",
+    "Bitte lade keine weiteren Bewerbungsunterlagen hoch.",
+    "Lade Zeugnisse der Bewerber in das interne System hoch.",
+    "In dieser Position lädst du Bewerbungsunterlagen von Kunden hoch.",
+])
+def test_german_upload_does_not_invent_additional_documents(source):
+    fields = _classify(source, [])
+    assert not fields["application_requirements"]
