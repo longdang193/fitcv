@@ -161,6 +161,27 @@ def test_invalid_stage6_handoff_does_not_bypass_fit_gate(mutate) -> None:
     assert result["status"] == "handoff_contract_failed"
 
 
+def test_responsibility_experience_facts_require_same_attested_fragment():
+    from fitcv.agentic_cv_analysis import _experience_evidence_facts
+
+    job = {"responsibility_entities": [
+        {"source_requirement_id": "tool", "text": "Build dashboards in Grafana"},
+        {"source_requirement_id": "research", "text": "Conduct market and competitor research"},
+    ]}
+    items = [
+        {"evidence_id": "wrong-tool", "text": "Built dashboards in Power BI.", "name": "Grafana dashboards"},
+        {"evidence_id": "cross-fragment", "text": "Built dashboards in Power BI. Reviewed Grafana permissions."},
+        {"evidence_id": "future", "text": "Planned to conduct market and competitor research."},
+        {"evidence_id": "direct", "text": "Conducted market and competitor research."},
+    ]
+    facts = _experience_evidence_facts(job, {}, {}, evidence_projection={"items": items})
+    by_id = {fact["requirement_id"]: fact for fact in facts}
+    assert by_id["tool"]["capability_evidence_ids"] == []
+    assert by_id["tool"]["qualified_evidence_ids"] == []
+    assert by_id["research"]["capability_evidence_ids"] == ["direct"]
+    assert by_id["research"]["qualified_evidence_ids"] == ["direct"]
+
+
 def test_responsibility_direct_support_reaches_requirement_coverage() -> None:
     job = {
         "responsibilities": ["Build SQL pipelines"],
@@ -188,6 +209,28 @@ def test_responsibility_direct_support_reaches_requirement_coverage() -> None:
     assert coverage[0]["selected_support"] == "verified"
     assert coverage[0]["support_method"] == "responsibility_direct_support"
     assert coverage[0]["supporting_evidence_ids"] == ["ev-sql"]
+
+
+def test_contextual_selection_cannot_become_stage7_direct_support() -> None:
+    from fitcv.evidence import retrieve_evidence_bundle
+
+    job = {
+        "responsibilities": ["Support stakeholder management."],
+        "responsibility_entities": [{"source_requirement_id": "req-duty", "text": "Support stakeholder management."}],
+    }
+    item = {"evidence_id": "transfer", "schema_version": "candidate-evidence.v1", "kind": "project",
+            "source_section": "projects", "text": "Supported SOP development and interdepartmental coordination.",
+            "scoring_context": "Supported SOP development and interdepartmental coordination."}
+    profile = {"schema_version": "candidate-profile.v2", "_projected_evidence_pool": [item]}
+    bundle = retrieve_evidence_bundle(profile, job, top_k=1, config={})
+    assert bundle["responsibility_context"]["selected"] == {"req-duty": ["transfer"]}
+    assert bundle["requirement_support"]["responsibility"]["selected"] == {}
+    result = _build_requirement_coverage(job, bundle["selected_evidence"], gap_summary={},
+                                         evidence_selection_summary=bundle, config={})[0]
+    assert result["selected_support"] != "verified"
+    assert result["support_method"] == "none"
+    assert result["supporting_evidence_ids"] == []
+    assert result["evidence_support_count"] == 0
 
 
 def test_loose_routes_project_backed_experience_gap_as_stretch() -> None:

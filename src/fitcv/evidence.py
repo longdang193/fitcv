@@ -106,7 +106,7 @@ def bounded_term_values(
             break
     return result
 
-REQUIREMENT_SUPPORT_POLICY_VERSION = "requirement-support-v6"
+REQUIREMENT_SUPPORT_POLICY_VERSION = "requirement-support-v8"
 EXPERIENCE_EVIDENCE_POLICY_VERSION = "experience-evidence-v1"
 EXPERIENCE_EVIDENCE_MODES = frozenset({"loose", "full", "strict"})
 _QUALIFIER_CONTEXT_TERMS = (
@@ -3591,13 +3591,20 @@ def _evidence_text(item: dict[str, Any]) -> str:
     return _normalize_optional_text(item.get("text"))
 
 
-_RESPONSIBILITY_PREPOSITIONS = frozenset({"across", "at", "for", "in", "on", "using", "with", "within"})
+_RESPONSIBILITY_PREPOSITIONS = frozenset({
+    "about", "across", "at", "by", "during", "for", "from", "in", "into", "on",
+    "through", "using", "with", "within",
+})
 _RESPONSIBILITY_GRAMMAR_WORDS = frozenset({
     "a", "an", "and", "are", "be", "because", "but", "can", "for", "from",
     "have", "higher", "in", "is", "it", "more", "of", "on", "or", "prior",
     "s", "than", "that", "the", "their", "to", "we", "would", "you", "your",
+    "including",
 })
 
+# Broad equivalences are relevance/transfer candidates, not duty proof.
+# A common action/domain (or parent title) cannot supply a missing scoped
+# action, object, tool, process, or responsibility in the source fragment.
 _RESPONSIBILITY_PROOF_RULES = (
     {
         "requirement": r"\b(reach\s+for\s+a?\s*tool|claude\s+code)\b",
@@ -3650,8 +3657,13 @@ _RESPONSIBILITY_PROOF_RULES = (
 
 def _responsibility_stem(token: str) -> str:
     token = token.casefold()
-    if token in {"built", "created", "used"}:
-        return {"built": "build", "created": "create", "used": "use"}[token]
+    if token in {"built", "created", "creating", "used", "led"}:
+        return {"built": "build", "created": "create", "creating": "create", "used": "use", "led": "lead"}[token]
+    # Match the ordinary inflections of common evidence actions. The
+    # suffix stemmer below already strips -ed/-ing from these forms.
+    if token in {"manage", "analyze", "prepare", "provide", "coordinate", "execute",
+                 "derive", "schedule", "improve", "validate"}:
+        return token[:-1]
     if token.endswith("ies") and len(token) > 4:
         return token[:-3] + "y"
     if token.endswith("ing") and len(token) > 5:
@@ -3665,18 +3677,37 @@ def _responsibility_stem(token: str) -> str:
     return token
 
 
+def _responsibility_tokens(text: str) -> set[str]:
+    return {
+        _responsibility_stem(token)
+        for token in re.findall(r"[^\W_]+", _normalize_optional_text(text).casefold())
+        if token not in _STOPWORDS
+        and token not in _RESPONSIBILITY_GRAMMAR_WORDS
+        and token not in _RESPONSIBILITY_PREPOSITIONS
+    }
+
+
 def _responsibility_parts(text: str) -> tuple[str, set[str], set[str]]:
-    tokens = re.findall(r"[a-z0-9]+", _normalize_optional_text(text).casefold())
-    marker_index = next(
-        (index for index, token in enumerate(tokens) if token in _RESPONSIBILITY_PREPOSITIONS),
-        len(tokens),
+    normalized = _normalize_optional_text(text).casefold()
+    # Numeric duration is assessed separately by the existing comparator.
+    # Do NOT discard everything after a preposition: that is often the
+    # actual duty scope ("dashboards in Grafana", "support the team in KYC").
+    content = re.sub(
+        r"\b(?:(?:at\s+least|minimum|mindestens|more\s+than|mehr\s+als|"
+        r"less\s+than|under|weniger\s+als|at\s+most|no\s+more\s+than|"
+        r"not\s+more\s+than|no\s+less\s+than|not\s+less\s+than)\s+)?"
+        r"\d+(?:[.,]\d+)?\s*(?:\+|plus)?\s*(?:years?|yrs?|jahre|jahren|"
+        r"months?|monate|monat)\b",
+        " ",
+        normalized,
     )
     core = [
         token
-        for token in tokens[:marker_index]
-        if token not in _STOPWORDS and token not in _RESPONSIBILITY_GRAMMAR_WORDS
+        for token in re.findall(r"[^\W_]+", content)
+        if token not in _STOPWORDS
+        and token not in _RESPONSIBILITY_GRAMMAR_WORDS
+        and token not in _RESPONSIBILITY_PREPOSITIONS
     ]
-    normalized = _normalize_optional_text(text).casefold()
     qualifiers = {
         term
         for term in _QUALIFIER_CONTEXT_TERMS
@@ -3689,7 +3720,7 @@ def _responsibility_parts(text: str) -> tuple[str, set[str], set[str]]:
 
 def _responsibility_constraints(text: str) -> dict[str, Any]:
     normalized = _normalize_optional_text(text).casefold()
-    tokens = re.findall(r"[a-z0-9]+", normalized)
+    tokens = re.findall(r"[^\W_]+", normalized)
     action, objects, qualifiers = _responsibility_parts(text)
     duration = _parse_duration_qualifier(normalized)
     entity_tokens: set[str] = set()
@@ -3771,7 +3802,11 @@ def _related_education_domain_match(
 
 
 def _responsibility_term_aliases(term: str) -> tuple[str, ...]:
-    return tuple(dict.fromkeys((term, f"{term}ing", f"{term}ed", f"{term}s")))
+    variants = [term, f"{term}ing", f"{term}ed", f"{term}s"]
+    if term.endswith("e"):
+        variants.extend((f"{term}d", f"{term[:-1]}ing"))
+    variants.extend({"build": ("built",), "lead": ("led",)}.get(term, ()))
+    return tuple(dict.fromkeys(variants))
 
 
 def _responsibility_is_negated(text: str, terms: set[str]) -> bool:
@@ -3809,6 +3844,8 @@ def _responsibility_rule_support(
             *(str(metadata.get(field) or "") for field in ("name", "title", "role", "business_value")),
         ]
     )
+    candidate_match = False
+    contextual_match = False
     for rule in _RESPONSIBILITY_PROOF_RULES:
         if not re.search(str(rule["requirement"]), _normalize_optional_text(requirement_text).casefold()):
             continue
@@ -3817,16 +3854,126 @@ def _responsibility_rule_support(
             continue
         action_match = _responsibility_alias_present(proof_text, tuple(rule["actions"]))
         object_match = _responsibility_alias_present(proof_text, tuple(rule["objects"]))
-        if action_match and object_match:
-            return {
-                "candidate_match": True,
-                "action_match": True,
-                "object_match": True,
-            }
-    return {"candidate_match": False, "action_match": False, "object_match": False}
+        if not (action_match and object_match):
+            continue
+        candidate_match = True
+        # For an assigned context (rather than a loose retrieval candidate),
+        # require action/object evidence in the source fragment. Educational
+        # parent metadata may provide the degree context of coursework; it
+        # still cannot prove the degree or complete duty.
+        contextual_text = evidence_text
+        if source_section == "education":
+            contextual_text += " " + " ".join(str(metadata.get(field) or "") for field in ("role", "title"))
+        if (
+            _responsibility_alias_present(contextual_text, tuple(rule["actions"]))
+            and _responsibility_alias_present(contextual_text, tuple(rule["objects"]))
+        ):
+            contextual_match = True
+            break
+    return {"candidate_match": candidate_match, "contextual_match": contextual_match}
 
 
-def _assess_responsibility_support(
+def _experience_responsibility_scopes(text: str) -> list[set[str]] | None:
+    """Only explicit experience qualifications allow alternative domains.
+
+    A duty containing "recruitment" or "experience" in its tail is not an
+    experience qualification. Commas stand for alternatives only in an
+    explicit OR list; conjunctive scope within an alternative is retained.
+    """
+    match = re.match(
+        r"^(?:(?:previous|prior|initial|first|relevant|practical|professional)\s+)?"
+        r"experience\s+(?:in|with)\s+(.+)$",
+        _normalize_optional_text(text).casefold(),
+    )
+    if not match:
+        return None
+    tail = re.split(
+        r"\b(?:would be beneficial|is (?:desirable|beneficial|preferred|not essential)|"
+        r"but is not essential)\b",
+        match.group(1),
+        maxsplit=1,
+    )[0]
+    alternatives = re.split(r"\s*(?:,|\bor\b)\s*", tail) if re.search(r"\bor\b", tail) else [tail]
+    scopes = []
+    for alternative in alternatives:
+        _, objects, _ = _responsibility_parts("experience " + alternative)
+        scope = objects - {"another"}
+        if scope:
+            scopes.append(scope)
+    return scopes
+
+
+_RESPONSIBILITY_ACTION_STEMS = frozenset(
+    _responsibility_stem(value)
+    for value in ("experience", "conduct", "manage", "develop", "research", "work",
+                  "build", "use", "create", "implement", "analyze", "deploy", "support",
+                  "coordinate", "lead", "perform", "execute", "design", "participate",
+                  "monitor", "audit", "review", "test", "maintain", "schedule", "present",
+                  "report", "collect", "check", "prepare", "apply", "validate",
+                  "investigate", "identify", "launch", "provide", "improve", "derive")
+)
+
+
+def _direct_experience_action(evidence_text: str) -> bool:
+    # Capability metadata alone does not establish performed work. Accept
+    # an explicit experience assertion or a concrete action in the actual
+    # evidence statement, with the complete requested domain checked below.
+    action, _, _ = _responsibility_parts(evidence_text)
+    return action in _RESPONSIBILITY_ACTION_STEMS and _responsibility_action_attested(evidence_text, action)
+
+
+def _responsibility_action_clauses(text: str) -> list[str]:
+    """Split only clear new coordinated actions, not object/skill lists.
+
+    A single action such as "build dashboards in Grafana" must not borrow
+    Grafana or a duration from a disconnected action in the same sentence.
+    Preserve shared-object verbs ("built and deployed dashboards") and
+    lists such as "market and competitor research".
+    """
+    normalized = _normalize_optional_text(text)
+    clauses: list[str] = []
+    start = 0
+    for match in re.finditer(
+        r"(?:[,;]\s*(?:(?:and|but)\s+)?|\b(?:and|but|whereas|while)\s+)"
+        r"(?=(?:also\s+)?(?P<verb>[^\W\d_]+)\b)",
+        normalized,
+        re.IGNORECASE,
+    ):
+        verb = match.group("verb").casefold()
+        if verb.endswith("ing") or _responsibility_stem(verb) not in _RESPONSIBILITY_ACTION_STEMS:
+            continue
+        _, preceding_objects, _ = _responsibility_parts(normalized[start:match.start()])
+        if not preceding_objects:
+            continue
+        clauses.append(normalized[start:match.start()].strip())
+        start = match.end()
+    clauses.append(normalized[start:].strip())
+    return clauses
+
+
+def _responsibility_action_attested(text: str, action: str) -> bool:
+    """Reject explicit prospective action, not actual work with future effects."""
+    normalized = _normalize_optional_text(text).casefold()
+    prospective = re.compile(
+        r"\b(?:will|would|could|may|might|should|"
+        r"plan(?:ned|ning)?\s+to|intend(?:ed|ing)?\s+to|"
+        r"propos(?:e|ed|ing)\s+to|expect(?:ed|ing)?\s+to|"
+        r"aim(?:ed|ing)?\s+to|hope(?:d|s)?\s+to|"
+        r"learn(?:ed|ing)?\s+to|interested\s+in)\s+(?:\w+\s+){0,3}$"
+    )
+    for match in re.finditer(r"[^\W\d_]+", normalized):
+        if _responsibility_stem(match.group()) != action:
+            continue
+        prefix = normalized[max(0, match.start() - 96):match.start()]
+        if prospective.search(prefix):
+            continue
+        if re.search(r"\b(?:if needed|if required|if requested)\b", normalized[match.end():]):
+            continue
+        return True
+    return False
+
+
+def _assess_responsibility_statement(
     requirement_text: str,
     evidence_text: str,
     evidence_metadata: dict[str, Any] | None = None,
@@ -3836,27 +3983,26 @@ def _assess_responsibility_support(
     action = str(constraints["action"])
     objects = set(constraints["objects"])
     qualifiers = set(constraints["qualifiers"])
-    evidence_tokens = {_responsibility_stem(token) for token in _tokenize(evidence_text)}
-    action_match = bool(action) and action in evidence_tokens
+    evidence_tokens = _responsibility_tokens(evidence_text)
+    action_match = bool(action) and _responsibility_action_attested(evidence_text, action)
     object_overlap = objects & evidence_tokens
-    object_match = not objects or objects <= evidence_tokens
-    qualifier_status = "satisfied" if qualifiers <= evidence_tokens else "unverified"
+    # An objectless/action-only match cannot establish a concrete duty.
+    object_match = bool(objects) and objects <= evidence_tokens
+    qualifier_status = "satisfied" if all(
+        _term_present(evidence_text, qualifier) for qualifier in qualifiers
+    ) else "unverified"
     entity_tokens = set(constraints["entity_tokens"])
-    domain_tokens = set(constraints["domain_tokens"])
     domain_concepts = list(constraints["domain_concepts"])
     level_tokens = set(constraints["level_tokens"])
     entity_match = not entity_tokens or entity_tokens <= evidence_tokens
     requirement_normalized = _normalize_optional_text(requirement_text).casefold()
-    if re.search(
-        r"\bexecutive\s+search\b|\brecruitment\b|\bresearch\s+or\b|\bprofessional\s+environment\b",
-        requirement_normalized,
-    ):
-        entity_match = not entity_tokens or bool(entity_tokens & evidence_tokens)
+    evidence_normalized = _normalize_optional_text(evidence_text).casefold()
+    source_section = str((evidence_metadata or {}).get("source_section") or "")
     domain_match = (
         not domain_concepts
         or any(concept <= evidence_tokens for concept in domain_concepts)
     )
-    if not domain_match and str((evidence_metadata or {}).get("source_section") or "") == "education":
+    if not domain_match and source_section == "education":
         domain_match = _related_education_domain_match(
             requirement_text,
             domain_concepts,
@@ -3871,24 +4017,46 @@ def _assess_responsibility_support(
         if not duration
         else _duration_satisfies(duration, evidence_duration or {}) is True
     )
+    # Credential domains are separately parsed alternatives, not duties.
+    # Require the degree itself in the actual evidence, never its parent title.
+    degree = re.match(r"^(?:a\s+)?(bachelor|master)(?:['’]?s)?\s+degree\b", requirement_normalized)
+    if degree:
+        action_match = (
+            (not source_section or source_section == "education")
+            and bool(re.search(rf"\b{degree.group(1)}(?:['’]?s)?\s+degree\b", evidence_normalized))
+            and not re.search(
+                r"\b(?:expected|planned|anticipated|prospective|future|will earn)\b",
+                evidence_normalized,
+            )
+        )
+        object_match = bool(action_match and domain_match)
+        # Parsed degree-domain alternatives, not a bag of all listed fields.
+        if domain_concepts:
+            entity_match = domain_match
+    scopes = _experience_responsibility_scopes(requirement_text)
+    if scopes is not None:
+        action_match = _direct_experience_action(evidence_text)
+        entity_match = any(scope <= evidence_tokens for scope in scopes)
+        object_match = entity_match
+
     rule_support = _responsibility_rule_support(requirement_text, evidence_text, evidence_metadata)
-    action_match = action_match or bool(rule_support["action_match"])
-    if rule_support["candidate_match"]:
-        object_match = bool(rule_support["object_match"])
-    candidate_match = action_match and (not objects or bool(object_overlap))
-    candidate_match = candidate_match or bool(rule_support["candidate_match"])
+    candidate_match = (action_match and bool(object_overlap)) or bool(rule_support["candidate_match"])
+    # Broad lexical equivalences remain candidates for retrieval/transfer
+    # only. They must never overwrite exact action, object or scope proof.
+    direct_scope_match = bool(
+        action_match and object_match and entity_match and level_domain_match
+        and source_section != "certifications"
+    )
+    candidate_match = candidate_match or direct_scope_match
     contradicted = _responsibility_is_negated(
         evidence_text,
         {term for term in (action, *objects, *qualifiers) if term},
     )
+    direct_scope_match = direct_scope_match and not contradicted
     verified_support = (
-        candidate_match
-        and object_match
-        and entity_match
+        direct_scope_match
         and duration_match
-        and level_domain_match
         and qualifier_status == "satisfied"
-        and not contradicted
     )
     policy, professional_evidence_required = _strict_professional_evidence_required(
         requirement_text,
@@ -3897,8 +4065,18 @@ def _assess_responsibility_support(
     )
     if professional_evidence_required:
         verified_support = False
+    # These legacy relevance rules can point to useful transferable/context
+    # evidence (including partial skill components and related coursework).
+    # They do not prove the requested duty or its missing scope.
+    contextual_match = (
+        bool(rule_support["contextual_match"])
+        and not contradicted and entity_match and duration_match and level_domain_match
+        and qualifier_status == "satisfied" and not professional_evidence_required
+    )
     return {
         "candidate_match": candidate_match,
+        "contextual_match": contextual_match,
+        "direct_scope_match": direct_scope_match,
         "action_match": action_match,
         "object_match": object_match,
         "entity_match": entity_match,
@@ -3909,6 +4087,42 @@ def _assess_responsibility_support(
         "verified_support": verified_support,
         "professional_evidence_required": professional_evidence_required,
         "experience_gap_reasons": policy["gap_reasons"] if professional_evidence_required else [],
+    }
+
+
+def _assess_responsibility_support(
+    requirement_text: str,
+    evidence_text: str,
+    evidence_metadata: dict[str, Any] | None = None,
+    config: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    assessment = _assess_responsibility_statement(
+        requirement_text, evidence_text, evidence_metadata, config,
+    )
+    # A compound source still requires every term and qualifier together.
+    # For single-action duties, use the actual action-local clause rather
+    # than assembling a proof from unrelated coordinated actions.
+    clauses = _responsibility_action_clauses(evidence_text)
+    if len(clauses) <= 1 or len(_responsibility_action_clauses(requirement_text)) > 1:
+        return assessment
+    scoped = [
+        _assess_responsibility_statement(requirement_text, clause, evidence_metadata, config)
+        for clause in clauses
+    ]
+    best = max(
+        scoped,
+        key=lambda item: (
+            item["verified_support"], item["direct_scope_match"], item["candidate_match"],
+        ),
+    )
+    # Never use this split to erase a contradiction in the original evidence.
+    if assessment["contradicted"]:
+        best = {**best, "contradicted": True, "qualifier_status": "contradicted",
+                "direct_scope_match": False, "verified_support": False}
+    return {
+        **best,
+        "candidate_match": assessment["candidate_match"] or any(item["candidate_match"] for item in scoped),
+        "contextual_match": not assessment["contradicted"] and assessment["contextual_match"],
     }
 
 
@@ -4147,14 +4361,17 @@ def _requirement_support_map(
     return {key: list(dict.fromkeys(value)) for key, value in support.items()}
 
 
-def _responsibility_support_map(
+def _responsibility_support_maps(
     items: list[dict[str, Any]],
     entities: list[dict[str, Any]],
     config: dict[str, Any] | None = None,
-) -> dict[str, list[str]]:
+    *,
+    include_context: bool = False,
+) -> tuple[dict[str, list[str]], dict[str, list[str]]]:
     support: dict[str, list[str]] = {}
+    context: dict[str, list[str]] = {}
     if not entities:
-        return support
+        return support, context
     # Reuse the same fragment extraction across every duty in this job.
     fragments_by_item = [(item, _support_fragments(item, config)) for item in items]
     for entity in entities:
@@ -4174,18 +4391,31 @@ def _responsibility_support_map(
             continue
         for item, fragments in fragments_by_item:
             evidence_id = str(item.get("evidence_id") or "").strip()
-            direct_support = any(
-                _assess_responsibility_support(
-                    requirement_text,
-                    str(fragment.get("text") or ""),
-                    item,
-                    config,
-                )["verified_support"]
-                for fragment in fragments
-            )
-            if evidence_id and direct_support:
-                support.setdefault(requirement_id, []).append(evidence_id)
-    return {key: list(dict.fromkeys(value)) for key, value in support.items()}
+            if not evidence_id:
+                continue
+            contextual_match = False
+            for fragment in fragments:
+                assessment = _assess_responsibility_support(
+                    requirement_text, str(fragment.get("text") or ""), item, config,
+                )
+                if assessment["verified_support"]:
+                    support.setdefault(requirement_id, []).append(evidence_id)
+                    break
+                contextual_match = contextual_match or assessment["contextual_match"]
+            else:
+                if include_context and contextual_match:
+                    context.setdefault(requirement_id, []).append(evidence_id)
+    return (
+        {key: list(dict.fromkeys(value)) for key, value in support.items()},
+        {key: list(dict.fromkeys(value)) for key, value in context.items()},
+    )
+
+
+def _responsibility_support_map(
+    items: list[dict[str, Any]], entities: list[dict[str, Any]],
+    config: dict[str, Any] | None = None,
+) -> dict[str, list[str]]:
+    return _responsibility_support_maps(items, entities, config)[0]
 
 
 def _annotate_responsibility_support(
@@ -4193,7 +4423,13 @@ def _annotate_responsibility_support(
     entities: list[dict[str, Any]],
     config: dict[str, Any] | None = None,
 ) -> dict[str, list[str]]:
-    support = _responsibility_support_map(items, entities, config)
+    support, context = _responsibility_support_maps(
+        items, entities, config, include_context=not bool((config or {}).get("_shortlist_assessment")),
+    )
+    evidence_to_context: dict[str, list[str]] = {}
+    for requirement_id, evidence_ids in context.items():
+        for evidence_id in evidence_ids:
+            evidence_to_context.setdefault(evidence_id, []).append(requirement_id)
     evidence_to_requirements: dict[str, list[str]] = {}
     for requirement_id, evidence_ids in support.items():
         for evidence_id in evidence_ids:
@@ -4202,6 +4438,7 @@ def _annotate_responsibility_support(
         evidence_id = str(item.get("evidence_id") or "")
         responsibility_ids = list(dict.fromkeys(evidence_to_requirements.get(evidence_id, [])))
         item["responsibility_requirement_ids"] = responsibility_ids
+        item["contextual_requirement_ids"] = list(dict.fromkeys(evidence_to_context.get(evidence_id, [])))
         item["supported_requirement_ids"] = list(dict.fromkeys([
             *list(item.get("supported_requirement_ids") or []),
             *responsibility_ids,
@@ -4223,6 +4460,15 @@ def _base_selection_score(item: dict[str, Any], *, policy: dict[str, Any]) -> fl
     return weighted_score + multi_channel_bonus
 
 
+def _selection_requirement_ids(item: dict[str, Any]) -> set[str]:
+    """Evidence selection may consider context; proof consumers never use it."""
+    return {
+        str(value)
+        for field in ("supported_requirement_ids", "contextual_requirement_ids")
+        for value in list(item.get(field) or [])
+    }
+
+
 def _coverage_gain(
     item: dict[str, Any],
     covered_channel_scores: dict[str, float],
@@ -4238,8 +4484,7 @@ def _coverage_gain(
         for channel in RETRIEVAL_CHANNELS
     )
     requirement_gain = len(
-        set(str(value) for value in list(item.get("supported_requirement_ids") or []))
-        - covered_requirement_ids
+        _selection_requirement_ids(item) - covered_requirement_ids
     ) * float(policy.get("requirement_gain_weight", 0.0))
     return channel_gain + requirement_gain
 
@@ -4314,9 +4559,10 @@ def _select_final_evidence(
     selected: list[dict[str, Any]] = []
     covered_channel_scores = {channel: 0.0 for channel in RETRIEVAL_CHANNELS}
     covered_requirement_ids: set[str] = set()
+    covered_verified_ids: set[str] = set()
     remaining = list(merged_pool)
     while remaining and len(selected) < top_k:
-        ranked: list[tuple[float, float, str, int]] = []
+        ranked: list[tuple[int, int, float, float, str, int]] = []
         for index, item in enumerate(remaining):
             coverage_gain = _coverage_gain(
                 item,
@@ -4324,15 +4570,17 @@ def _select_final_evidence(
                 covered_requirement_ids,
                 policy=policy,
             )
-            new_requirement_count = len(
+            new_requirement_count = len(_selection_requirement_ids(item) - covered_requirement_ids)
+            new_verified_count = len(
                 set(str(value) for value in list(item.get("supported_requirement_ids") or []))
-                - covered_requirement_ids
+                - covered_verified_ids
             )
             dynamic_score = (
                 coverage_gain
                 + (_base_selection_score(item, policy=policy) * float(policy.get("residual_score_factor", 0.0)))
             )
             ranked.append((
+                new_verified_count if float(policy.get("requirement_gain_weight", 0.0)) > 0.0 else 0,
                 new_requirement_count if float(policy.get("requirement_gain_weight", 0.0)) > 0.0 else 0,
                 dynamic_score,
                 coverage_gain,
@@ -4341,9 +4589,9 @@ def _select_final_evidence(
             ))
         if not ranked:
             break
-        _, best_score, best_coverage_gain, _, best_index = min(
+        _, _, best_score, best_coverage_gain, _, best_index = min(
             ranked,
-            key=lambda value: (-value[0], -value[1], -value[2], value[3]),
+            key=lambda value: (-value[0], -value[1], -value[2], -value[3], value[4]),
         )
         if best_coverage_gain <= 0.0:
             break
@@ -4354,7 +4602,8 @@ def _select_final_evidence(
                 covered_channel_scores[channel],
                 float(channel_scores.get(channel) or 0.0),
             )
-        covered_requirement_ids.update(
+        covered_requirement_ids.update(_selection_requirement_ids(chosen))
+        covered_verified_ids.update(
             str(value) for value in list(chosen.get("supported_requirement_ids") or [])
         )
         chosen["selection_score"] = round(best_score, 6)
@@ -4851,36 +5100,40 @@ def retrieve_evidence_bundle(
                     str(item.get("evidence_id") or ""),
                 ),
             )[: int(semantic_settings["channel_pool_size"])]
-    requirement_candidates: list[dict[str, Any]] = []
+    # Reserve one scoped evidence candidate per entity. Contextual assignments
+    # use a separate channel and never outrank verified support reservations.
     seen_requirement_candidate_ids: set[str] = set()
-    for entity in responsibility_entities:
-        requirement_id = str(
-            entity.get("source_requirement_id")
-            or entity.get("requirement_instance_id")
-            or entity.get("id")
-            or ""
-        ).strip()
-        if not requirement_id:
-            continue
-        candidate = next(
-            (
-                item for item in base_items
-                if requirement_id in set(str(value) for value in list(item.get("responsibility_requirement_ids") or []))
-            ),
-            None,
-        )
-        evidence_id = str((candidate or {}).get("evidence_id") or "")
-        if candidate is None or not evidence_id or evidence_id in seen_requirement_candidate_ids:
-            continue
-        reserved = dict(candidate)
-        reserved["channel"] = "requirement_support"
-        reserved["channel_score"] = 1.0
-        reserved["channel_subscore"] = {"verified_requirement": 1.0}
-        reserved["channel_rationale"] = [requirement_id]
-        requirement_candidates.append(reserved)
-        seen_requirement_candidate_ids.add(evidence_id)
-    if requirement_candidates:
-        channel_pools["requirement_support"] = requirement_candidates
+    covered_requirement_ids: set[str] = set()
+    reservation_channels = [("requirement_support", "responsibility_requirement_ids", "verified_requirement")]
+    if not shortlist_proof:
+        reservation_channels.append(("responsibility_context", "contextual_requirement_ids", "contextual_requirement"))
+    for channel, field, reason in reservation_channels:
+        candidates: list[dict[str, Any]] = []
+        for entity in responsibility_entities:
+            requirement_id = str(
+                entity.get("source_requirement_id")
+                or entity.get("requirement_instance_id")
+                or entity.get("id")
+                or ""
+            ).strip()
+            if not requirement_id or requirement_id in covered_requirement_ids:
+                continue
+            candidate = next((item for item in base_items if requirement_id in item.get(field, [])), None)
+            evidence_id = str((candidate or {}).get("evidence_id") or "")
+            if candidate is None or not evidence_id:
+                continue
+            covered_requirement_ids.add(requirement_id)
+            if evidence_id in seen_requirement_candidate_ids:
+                continue
+            reserved = dict(candidate)
+            reserved["channel"] = channel
+            reserved["channel_score"] = 1.0
+            reserved["channel_subscore"] = {reason: 1.0}
+            reserved["channel_rationale"] = [requirement_id]
+            candidates.append(reserved)
+            seen_requirement_candidate_ids.add(evidence_id)
+        if candidates:
+            channel_pools[channel] = candidates
     if shortlist_proof:
         # Selection, proof recovery into a CV word budget, and responsibility
         # reassessment of the selected subset are downstream concerns. For the
@@ -4911,10 +5164,16 @@ def retrieve_evidence_bundle(
     selection_result = selection_engine.run(channel_pools, canonical_items=canonical_items)
     merged_pool = list(selection_result["merged_pool"])
     selected_evidence = list(selection_result["selected_evidence"])
+    pool_support, pool_context = _responsibility_support_maps(
+        merged_pool, responsibility_entities, config, include_context=True,
+    )
+    selected_support, selected_context = _responsibility_support_maps(
+        selected_evidence, responsibility_entities, config, include_context=True,
+    )
     responsibility_support = {
         "canonical": canonical_responsibility_support,
-        "pool": _responsibility_support_map(merged_pool, responsibility_entities, config),
-        "selected": _responsibility_support_map(selected_evidence, responsibility_entities, config),
+        "pool": pool_support,
+        "selected": selected_support,
         "requirement_ids": sorted(
             str(entity.get("source_requirement_id") or entity.get("requirement_instance_id") or entity.get("id") or "").strip()
             for entity in responsibility_entities
@@ -5010,6 +5269,11 @@ def retrieve_evidence_bundle(
         ),
     )
     payload["assessment_candidates"] = assessment_candidates
+    payload["responsibility_context"] = {
+        "canonical": _requirement_support_map(canonical_items, "contextual_requirement_ids"),
+        "pool": pool_context,
+        "selected": selected_context,
+    }
     def _pair_count(mapping: dict[str, list[str]]) -> int:
         return sum(len(list(values or [])) for values in mapping.values())
 
