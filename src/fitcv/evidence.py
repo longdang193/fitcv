@@ -1852,6 +1852,45 @@ def normalise_evidence_item(
         "scoring_context": " ".join(part for part in (name, business_value, *domain_tags, *responsibility_themes) if part),
     }
 
+_INVENTORY_MODALITY = re.compile(
+    r"\b(?:no|not|never|without|or|only|optional\w*|future|planned|planning|propos\w*|"
+    r"consider\w*|intend\w*|learn\w*|hypothetical|possible|potential|unused|unfamiliar|lack\w*|excluded|unsupported|unverified|alternative\w*|"
+    r"nicht|kein\w*|ohne|oder|geplant|zuk\w*nftig)\b", re.I,
+)
+_INVENTORY_ATOM = re.compile(r"[A-Za-z][A-Za-z0-9._+#-]{0,47}")
+
+
+def _attested_inventory_atoms(
+    parent: dict[str, Any], evidence: dict[str, Any], uploaded_ids: set[str], blocked_skills: set[str],
+) -> set[str] | None:
+    """Recover literal tool names only from a source-backed, atomic stack row.
+
+    A technology inventory is not proof of duration, proficiency or applied
+    professional experience. Unstructured descriptions and alternatives stay
+    on the existing evidence path.
+    """
+    text = _normalize_optional_text(evidence.get("text"))
+    if (evidence.get("kind") != "project_highlight"
+            or evidence.get("title") != "Technology stack"
+            or not str(evidence.get("id") or "").startswith("project_technology_")
+            or text not in _normalize_text_list(parent.get("technology_tags"))):
+        return None
+    def uploaded_refs(record: dict[str, Any]) -> set[str]:
+        return {str(ref.get("document_id") or "") for ref in record.get("source_refs") or []
+                if isinstance(ref, dict)} & uploaded_ids
+    if not uploaded_refs(parent).intersection(uploaded_refs(evidence)):
+        return None
+    if _INVENTORY_MODALITY.search(text):
+        return None
+    label, sep, values = text.partition(":")
+    if sep and not re.fullmatch(r"[A-Za-z][A-Za-z0-9 /&-]{0,79}", label.strip()):
+        return None
+    atoms = [value.strip() for value in (values if sep else label).split(",")]
+    if not 1 <= len(atoms) <= 12 or not all(_INVENTORY_ATOM.fullmatch(atom) for atom in atoms):
+        return None
+    return {canonicalize_skill(atom) for atom in atoms} - blocked_skills
+
+
 def project_candidate_evidence(profile: dict[str, Any]) -> list[dict[str, Any]]:
     """Flatten every canonical nested evidence item through one runtime path."""
     cached = profile.get("_projected_evidence_pool")
@@ -1871,6 +1910,10 @@ def project_candidate_evidence(profile: dict[str, Any]) -> list[dict[str, Any]]:
             for evidence_id in claim.get("evidence_refs") or []:
                 by_evidence.setdefault(str(evidence_id), []).append(name)
 
+    uploaded_ids = {str(doc.get("id") or "") for doc in canonical.get("source_documents") or []
+                    if isinstance(doc, dict) and doc.get("origin") == "uploaded"}
+    blocked_skills = {canonicalize_skill(str(claim.get("name") or ""))
+                      for claim in canonical.get("skills") or [] if claim.get("support_status") != "supported"}
     projected: list[dict[str, Any]] = []
     for section in EVIDENCE_SECTIONS:
         for parent in canonical.get(section) or []:
@@ -1938,6 +1981,11 @@ def project_candidate_evidence(profile: dict[str, Any]) -> list[dict[str, Any]]:
                 )
                 title = _normalize_optional_text(evidence.get("title"))
                 text = _normalize_optional_text(evidence.get("text"))
+                inventory_atoms = _attested_inventory_atoms(parent, evidence, uploaded_ids, blocked_skills) if section == "projects" else None
+                if inventory_atoms is not None:
+                    # The exact stack line, not all project-level linked
+                    # claims, is the evidence for each listed technology.
+                    skills = sorted(inventory_atoms)
                 parent_context_terms = (
                     _normalize_optional_text(parent.get("description")),
                     _normalize_optional_text(parent.get("business_value")),
@@ -1984,6 +2032,7 @@ def project_candidate_evidence(profile: dict[str, Any]) -> list[dict[str, Any]]:
                         "domain_tags": domain_tags,
                         "responsibility_themes": responsibility_themes,
                         "skills": skills,
+                        **({"literal_inventory_only": True} if inventory_atoms is not None else {}),
                         "source_refs": copy.deepcopy(evidence.get("source_refs") or []),
                         "scoring_context": scoring_context,
                         "evidence_type": "candidate_evidence",
@@ -4201,9 +4250,19 @@ def _assess_requirement_support(
         "contradicting_qualifiers": [],
     }
     if not canonical_match:
-        return assessment
+        return {**assessment, "no_canonical_match": True}
 
     qualifiers = dict(descriptor.get("qualifiers") or {})
+    if item.get("literal_inventory_only") and (
+        qualifiers or experience_requirement_policy(str(descriptor.get("requirement") or ""), descriptor)["experience_shaped"]
+    ):
+        # A stack declaration establishes the named technology, but not
+        # the additional scope of an experience/proficiency requirement.
+        policy, professional_required = _strict_professional_evidence_required(
+            str(descriptor.get("requirement") or ""), item, config, descriptor,
+        )
+        return {**assessment, "professional_evidence_required": professional_required,
+                "experience_gap_reasons": policy["gap_reasons"] if professional_required else []}
     fragments = _support_fragments(item, config)
     if qualifiers:
         scoped = []
