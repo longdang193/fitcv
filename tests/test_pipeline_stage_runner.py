@@ -206,6 +206,7 @@ def test_requirement_aware_shortlist_assesses_full_pool_before_compact_selection
                 "req-1": {
                     "qualified_support": index < 3,
                     "canonical_match": index < 3,
+                    "no_canonical_match": index >= 3,
                     "qualifier_status": "verified" if index < 3 else "unverified",
                 }
             },
@@ -246,7 +247,8 @@ def test_requirement_aware_shortlist_assesses_full_pool_before_compact_selection
     assert calls == [3]
     assert admitted[0]["coverage"]["states"][0]["state"] == "S"
     assert admitted[0]["coverage"]["states"][0]["evidence_ids"] == ["ev-0", "ev-1", "ev-2"]
-    assert len(admitted[0]["stage5_evidence"]) == 4
+    assert len(admitted[0]["stage5_evidence"]) == 3
+    assert {row["evidence_id"] for row in admitted[0]["stage5_evidence"]} == {"ev-0", "ev-1", "ev-2"}
     assert state["shortlist_diagnostics"]["assessment_fingerprint"]
 
 

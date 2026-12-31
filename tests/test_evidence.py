@@ -4497,3 +4497,75 @@ def test_shortlist_candidate_expansion_retains_reviewed_no_support_not_in_pool()
     assert candidates == [{"evidence_id": "reviewed-negative", "requirement_assessments": {
         "required-a": {"reviewed": True, "no_support": True},
     }}]
+
+def test_source_backed_project_inventory_recovers_atomic_skills_without_borrowing_peer_links():
+    profile = _v2_profile()
+    parent = profile["projects"][0]
+    refs = parent["source_refs"]
+    row_id = "project_technology_inventory_example"
+    text = "Business-data analysis: pandas, openpyxl"
+    parent["technology_tags"] = [text]
+    parent["evidence"].append({"id": row_id, "kind": "project_highlight", "title": "Technology stack",
+                               "text": text, "source_refs": refs})
+    python_claim = next(skill for skill in profile["skills"] if skill["name"].casefold() == "python")
+    python_claim["evidence_refs"].append(row_id)
+    item = next(item for item in project_candidate_evidence(profile) if item["evidence_id"] == row_id)
+    assert set(item["skills"]) == {"pandas", "openpyxl"}
+    for skill in ("pandas", "openpyxl"):
+        assessment = evidence_module._assess_requirement_support(
+            item, {"canonical_skill": skill, "requirement": skill}, {})
+        assert assessment["qualified_support"]
+    unrelated = evidence_module._assess_requirement_support(
+        item, {"canonical_skill": "python", "requirement": "Python"}, {})
+    assert unrelated["canonical_match"] is False
+    assert unrelated["no_canonical_match"] is True
+    assert not evidence_module._assess_requirement_support(
+        item, {"canonical_skill": "pandas", "requirement": "Professional experience with pandas"}, {})["qualified_support"]
+
+@pytest.mark.parametrize("text", [
+    "Future: pandas, openpyxl", "Business-data analysis: pandas, not openpyxl",
+    "Business-data analysis: pandas or openpyxl", "Business-data analysis: pandas (planned)",
+    "Business-data analysis: pandas; optional openpyxl", "Business-data analysis: pandas/OpenPyXL",
+])
+def test_project_inventory_does_not_infer_from_modal_or_ambiguous_prose(text):
+    profile = _v2_profile()
+    parent = profile["projects"][0]
+    parent["technology_tags"] = [text]
+    parent["evidence"].append({"id": "project_technology_uncertain", "kind": "project_highlight",
+        "title": "Technology stack", "text": text, "source_refs": parent["source_refs"]})
+    item = next(item for item in project_candidate_evidence(profile) if item["evidence_id"] == "project_technology_uncertain")
+    assert "pandas" not in item["skills"]
+    assert "openpyxl" not in item["skills"]
+
+@pytest.mark.parametrize("match_parent,block_claim", [(False, False), (True, True)])
+def test_project_inventory_requires_parent_attestation_and_never_overrides_non_supported_claim(match_parent, block_claim):
+    profile = _v2_profile()
+    parent = profile["projects"][0]
+    text = "Business-data analysis: pandas, openpyxl"
+    parent["technology_tags"] = [text] if match_parent else []
+    parent["evidence"].append({"id": "project_technology_scope", "kind": "project_highlight",
+        "title": "Technology stack", "text": text, "source_refs": parent["source_refs"]})
+    if block_claim:
+        profile["skills"].append({"id": "skill_pandas", "name": "pandas", "origin": profile["skills"][0]["origin"],
+            "support_status": "claimed_only", "confidence": 0.5, "evidence_refs": []})
+    item = next(item for item in project_candidate_evidence(profile) if item["evidence_id"] == "project_technology_scope")
+    assert "pandas" not in item["skills"]
+    if match_parent:
+        assert "openpyxl" in item["skills"]
+
+@pytest.mark.parametrize("origin", ["declared", "uploaded"])
+def test_project_inventory_requires_matching_uploaded_parent_source(origin):
+    profile = _v2_profile()
+    parent = profile["projects"][0]
+    doc = {**profile["source_documents"][0], "id": "doc_inventory_other", "origin": origin}
+    profile["source_documents"].append(doc)
+    text = "Business-data analysis: pandas, openpyxl"
+    parent["technology_tags"] = [text]
+    parent["evidence"].append({"id": "project_technology_declared", "kind": "project_highlight",
+        "title": "Technology stack", "text": text, "source_refs": [{"document_id": doc["id"]}]})
+    if origin == "declared":
+        with pytest.raises(ValueError, match="requires uploaded source_refs"):
+            project_candidate_evidence(profile)
+    else:
+        item = next(item for item in project_candidate_evidence(profile) if item["evidence_id"] == "project_technology_declared")
+        assert not item["skills"]

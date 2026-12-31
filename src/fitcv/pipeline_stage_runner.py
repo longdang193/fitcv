@@ -255,7 +255,7 @@ def _shortlist_assessment_policy(config: Mapping[str, Any]) -> tuple[dict[str, A
     else:
         policy_fingerprint = compile_semantic_policy(settings)["policy_fingerprint"]
     return {
-        "assessment_version": "per_evidence_v22",
+        "assessment_version": "per_evidence_v23",
         "execution_mode": SHORTLIST_PROOF_RETRIEVAL_MODE,
         "strategy": resolve_retrieval_strategy(settings),
         "top_k": 3,
@@ -584,6 +584,11 @@ def _execute_requirement_aware_shortlist_stage(
                         or qualifier_status in {"unsupported", "no_support", "absent"}
                     )
                 )
+                if assessment.get("no_canonical_match") is True:
+                    # The item was in the job-wide pool, but the per-skill
+                    # assessor actually found no match. Do not cite it as
+                    # relevant to an unrelated requirement.
+                    continue
                 if qualified_support:
                     support_status, reviewed = "supported", True
                 elif attributable_partial:
